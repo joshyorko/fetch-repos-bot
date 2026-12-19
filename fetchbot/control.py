@@ -59,10 +59,14 @@ def preflight() -> list[dict]:
                        "detail": "provider shorthand supported" if ok else "needs v18.20.1 or newer"})
     else:
         checks.append({"level": "error", "label": "RCC not found", "detail": "install rcc and put it on PATH"})
-    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
-    checks.append({"level": "ok", "label": "GitHub token", "detail": "private repos + 5000 API calls/h"}
-                  if token else {"level": "warn", "label": "No GitHub token",
-                                 "detail": "public repos only, 60 API calls/h"})
+    from fetchbot.secrets import github_token
+
+    source = "env" if (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")) else "gh"
+    token = github_token()
+    checks.append({"level": "ok", "label": f"GitHub token ({source})",
+                   "detail": "private repos + 5000 API calls/h"} if token else
+                  {"level": "warn", "label": "No GitHub token",
+                   "detail": "public repos only; run `gh auth login` or set GITHUB_TOKEN"})
     try:
         state_dir().mkdir(parents=True, exist_ok=True)
         checks.append({"level": "ok", "label": "State dir", "detail": str(state_dir())})

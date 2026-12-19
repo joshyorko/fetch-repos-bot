@@ -20,8 +20,33 @@ SENSITIVE_NAMES = ("token", "clone_url", "authorization", "headers", "env", "bas
                    "environ", "extra_env", "auth_env", "password")
 
 
+_GH_TOKEN: list = []  # cache: [] = not looked up yet, [None] = unavailable
+
+
 def github_token() -> str | None:
-    return os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    """GITHUB_TOKEN / GH_TOKEN, else the GitHub CLI login (`gh auth token`).
+
+    FRB_USE_GH_AUTH=0 disables the gh fallback. The value is never logged: this
+    module is excluded from Robocorp log instrumentation (pyproject.toml)."""
+    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if token:
+        return token
+    if os.getenv("FRB_USE_GH_AUTH", "1") == "0":
+        return None
+    if not _GH_TOKEN:
+        import shutil
+        import subprocess
+
+        value = None
+        gh = shutil.which("gh")
+        if gh:
+            try:
+                out = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=10)
+                value = out.stdout.strip() or None if out.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired):
+                value = None
+        _GH_TOKEN.append(value)
+    return _GH_TOKEN[0]
 
 
 def protect_logs() -> None:
