@@ -1,0 +1,6 @@
+{
+  "_comment": "Example only: point RC_REDIS_URL at a Redis you operate. Queue names come from FRB_RUN_ID (never set RC_WORKITEM_QUEUE_NAME). Workers on several hosts also need FRB_STATE_DIR on storage they can all reach. Not exercised by CI.",
+  "RC_WORKITEM_ADAPTER": "RedisAdapter",
+  "RC_REDIS_URL": "redis://localhost:6379/0",
+  "RC_WORKITEM_ORPHAN_TIMEOUT_MINUTES": "30"
+}

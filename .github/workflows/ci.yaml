@@ -1,0 +1,64 @@
+name: CI (shared-queue acceptance)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RCC_VERSION: v18.20.2
+  RCC_SHA256: 93d9d5db8a389b3bf98038c532d2445bffe3c283cd7b3ef6b9483574d964c72d
+
+jobs:
+  acceptance:
+    # One job, one host: every RCC process shares one run-scoped SQLite DB outside output/.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RCC ${{ env.RCC_VERSION }} (checksum-verified)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/rcc" "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+          echo "${RCC_SHA256}  $RUNNER_TEMP/bin/rcc" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/rcc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Holotree
+        uses: actions/cache@v4
+        with:
+          path: ~/.robocorp
+          key: holotree-${{ runner.os }}-${{ env.RCC_VERSION }}-${{ hashFiles('conda.yaml') }}
+
+      - name: Build environment + unit tests
+        env:
+          # RCC resolves the pinned uv release via the GitHub API (anonymous calls are rate limited).
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rcc config identity -t
+          rcc run --dev -t UnitTests --silent
+
+      - name: Offline acceptance (concurrency, uneven work, empty, malformed, interrupted worker)
+        env:
+          FRB_ACCEPTANCE_DIR: ${{ runner.temp }}/acceptance
+        run: scripts/acceptance.sh
+
+      - name: Upload acceptance runs (reports, dashboards, per-attempt logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-runs
+          path: |
+            ${{ runner.temp }}/acceptance/state/runs/*/final/report*.json
+            ${{ runner.temp }}/acceptance/state/runs/*/final/results.csv
+            ${{ runner.temp }}/acceptance/state/runs/*/dashboard.html
+            ${{ runner.temp }}/acceptance/state/runs/*/manifest.json
+            ${{ runner.temp }}/acceptance/state/runs/*/stages.log
+            ${{ runner.temp }}/acceptance/state/runs/*/recoveries.jsonl
+            ${{ runner.temp }}/acceptance/state/runs/*/logs/
+          retention-days: 7

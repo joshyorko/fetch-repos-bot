@@ -1,127 +1,215 @@
-# Python Work Items with Custom Adapters
+# Fetch Repos Bot: RCC shared-queue workers
 
-A producer-consumer automation template demonstrating scalable work item processing with pluggable database backends.
+Reference implementation of **RCC shared-queue workers** on
+[`actions-work-items`](https://pypi.org/project/actions-work-items/): a producer
+records the expected repositories of a GitHub org, a bounded pool of RCC
+consumers *dynamically reserves* them from one shared queue, and a reporter
+reconciles every expected identity before the run may be called done.
 
-## Overview
+There is no sharding. Workers never get records by index; a worker id only names
+its log and scratch directories. A slow repository delays one worker, not a
+precomputed slice.
 
-This template showcases the [robocorp-adapters-custom](https://pypi.org/project/robocorp-adapters-custom/) library, which provides custom adapters for Robocorp's work items system. Instead of being limited to Robocorp Control Room, you can use **Redis**, **MongoDB**, or **SQLite** as your work item backend—perfect for self-hosted deployments, local development, and CI/CD pipelines.
+```text
+Seed ─▶ fetch_repos_<run> ─▶ Producer ─▶ fetch_repos_<run>_repos ─┬─▶ Consumer worker-1 ─┐
+        (seed payload)        (manifest:   (one item per repo,     ├─▶ Consumer worker-2 ─┼─▶ fetch_repos_<run>_results ─▶ Reporter
+                               expected     atomically reserved)   └─▶ Consumer worker-N ─┘     (one result per attempt)    (reconcile, archive,
+                               identities)                                                                                     dashboard)
+```
 
-## Setup
+## Quick start
 
-1. **Install RCC** (if not already installed):
-   - Download from [RCC releases](https://github.com/joshyorko/rcc/releases)
+Needs RCC **v18.20.1+** (`conda.yaml` uses the schema-v1 `uv-runtime` + `uv`
+shorthand), `git`, and `bash`. Export `GITHUB_TOKEN` for private repos, higher API
+limits and for RCC's verified uv download on the first environment build.
 
-2. **Start the backend services** (optional - for Redis/MongoDB):
-   ```bash
-   docker-compose up -d
-   ```
-   This starts:
-   - **Redis** on port `6379` (with RedisInsight UI on `5540`)
-   - **MongoDB** on port `27017` (with Mongo Express UI on `8081`)
-
-3. **Configure your adapter** by setting environment variables or using the provided env files in `devdata/`
-
-## Supported Adapters
-
-| Adapter | Environment Variable | Use Case |
-|---------|---------------------|----------|
-| **SQLite** | `RC_WORKITEM_ADAPTER=robocorp_adapters_custom._sqlite.SQLiteAdapter` | Local development, single-machine workflows |
-| **Redis** | `RC_WORKITEM_ADAPTER=robocorp_adapters_custom._redis.RedisAdapter` | Distributed workflows, high throughput |
-| **MongoDB** | `RC_WORKITEM_ADAPTER=robocorp_adapters_custom._docdb.DocumentDBAdapter` | Document storage, AWS DocumentDB compatible |
-
-## Usage
-
-Run the producer (creates work items):
 ```bash
-rcc run -t Producer -e devdata/env-sqlite-producer.json
-# or with Redis:
-rcc run -t Producer -e devdata/env-redis-producer.json
-# or with MongoDB:
-rcc run -t Producer -e devdata/env-docdb-producer.json
+FRB_ORG=robocorp FRB_MAX_WORKERS=4 scripts/run_pipeline.sh
+# -> Report:    .fetch-repos/runs/<run>/final/report.json
+# -> Dashboard: .fetch-repos/runs/<run>/dashboard.html
 ```
 
-Run the consumer (processes work items):
+The same thing step by step. Every process needs the same `FRB_RUN_ID`:
+
 ```bash
-rcc run -t Consumer -e devdata/env-sqlite-consumer.json
+export FRB_RUN_ID=demo-1 FRB_ORG=robocorp
+rcc run -t Seed --silent
+rcc run -t Producer --silent
+rcc run -t QueueStatus --silent                     # writes .fetch-repos/runs/demo-1/pending-repos.txt
+for i in 1 2 3; do FRB_WORKER_ID=worker-$i rcc run -t Consumer --silent & done; wait
+rcc run -t Reporter --silent                        # non-zero unless the run reconciles complete
 ```
 
-Run the reporter (generates summary):
+Other entry points:
+
+| Command | What it does |
+|---|---|
+| `rcc run -t AssistantOrg` | Guided UI: setup + preflight, live per-worker progress with cancel, results with recover/resume |
+| `FRB_ORG=<org> rcc run -t JATT --silent` | Fetch (or reuse `FRB_RUN_ID`) and pack the run into a [Josh's All the Things](https://github.com/joshyorko/josh-all-the-things) capsule |
+| `rcc run -t Dashboard --silent` | Re-render the dashboard from `final/report.json` |
+| `rcc run --dev -t InspectQueue --silent` | Counts + recent items for the run's three queues |
+| `rcc run --dev -t RecoverOrphanedItems --silent` | Return stale reservations to the queue (see [recovery limits](#recovery-limits)) |
+| `rcc run --dev -t UnitTests --silent` | Reconciliation, artifact and dashboard unit tests |
+| `scripts/acceptance.sh` | Offline end-to-end acceptance with real RCC workers (below) |
+
+`FRB_INPUT_FILE=<payload.json>` replaces `FRB_ORG` with an explicit list:
+`{"org": "x", "repos": [{"Name": "...", "URL": "..."}]}`. The acceptance
+fixtures use it to run without GitHub.
+
+## What a run leaves behind
+
+Everything lives under `FRB_STATE_DIR` (default `.fetch-repos/`), **outside**
+`output/`. RCC owns `output/` as its artifacts dir, so several RCC processes
+share it and it may be cleaned.
+
+```text
+.fetch-repos/runs/<run_id>/
+├── workitems.db              # the one shared SQLite queue DB for this run (all workers)
+├── work_item_files/          # SDK attachment root
+├── manifest.json             # expected identities + rejected input rows (producer)
+├── artifacts/repos/<repo>/<attempt>.zip   # per-attempt archive, digest recorded in the result
+├── logs/<worker|role>/launch-<n>/
+│   ├── log.html, output.robolog           # Robocorp log per process launch
+│   └── items/<attempt_id>.log              # sanitized per-attempt log (header written first)
+├── logs/console/*.log        # rcc console per process
+├── stages.log                # pipeline progress (used by the Assistant + CI summary)
+├── final/report.json         # reconciliation (source of truth)
+├── final/results.csv
+├── final/all-repos.zip       # verified successful archives; independent of worker count
+├── final/jatt/               # optional JATT capsule + receipt
+└── dashboard.html            # links are relative to the run dir
+```
+
+## Accounting: complete vs. success
+
+The Reporter never trusts exit codes. It joins the producer's manifest, every
+repo-queue item state, every result and each artifact's re-computed SHA-256:
+
+| Identity status | Meaning |
+|---|---|
+| `succeeded` | item DONE, final result success, archive present with matching digest and size, zip readable |
+| `failed` | item FAILED (`BUSINESS` = don't retry, `APPLICATION` = retryable), with or without a result; or the archive did not verify |
+| `rejected` | the producer refused the input row (`MALFORMED_ROW`, `MISSING_NAME`, `MISSING_URL`, `INVALID_URL`, `DUPLICATE_IDENTITY`) |
+| `unfinished` | still `PENDING`, still reserved (interrupted worker), or released DONE without a durable result |
+| `missing` | expected but never enqueued |
+| `unexpected` | queue item/result outside the manifest, e.g. a malformed item that failed with no output |
+
+* **complete**: manifest final, nothing missing, pending, still reserved, duplicated or unexpected.
+* **success**: complete, every accepted identity succeeded, and nothing was rejected.
+* Verdict `success` / `completed_with_failures` / `incomplete`. The Reporter exits
+  non-zero on `incomplete`, and with `FRB_REQUIRE_SUCCESS=1` also on failures.
+
+Ordinary queues publish a result *before* releasing the input. If a worker dies
+in between, recovery lets another worker redo the item. Results that share a
+source item are **attempts**: the latest is final and earlier ones are counted as
+`superseded`. Results for one identity from *different* items are **duplicates**
+and make the run incomplete. Attempts that left an item log but no result (e.g.
+SIGKILL mid-clone) are kept as `abandoned` evidence.
+
+Messages, item logs and Robocorp logs go through `actions-robot-utils`
+redaction. The token is registered with `robocorp.log.hide_from_output`, clone
+URLs are logged without credentials, and git prompts are disabled.
+
+## Adapter boundaries
+
+| Backend | Status here |
+|---|---|
+| **SQLite (default)** | Qualified by `scripts/acceptance.sh`: one host or one CI job, one absolute DB per run outside `output/`, concurrent RCC consumers (`BEGIN IMMEDIATE` reservation). **Never copy the DB to other pods**: each copy becomes an independent queue. |
+| Redis / DocumentDB (`devdata/env-redis.json`, `devdata/env-docdb-local.json`) | Supported by the SDK adapters and honored by `fetchbot/config.py`, but **not exercised** here, and their clients are not in `conda.yaml` (add `redis`, or `pymongo` + `dnspython`). Workers on multiple hosts need a qualified shared service *and* `FRB_STATE_DIR` on storage every worker and the reporter can read (archives, logs, manifest). Live jobs set connection env in the job, never via committed devdata files. |
+| FileAdapter | Refused: it cannot be shared by concurrent consumers. |
+| Native recovery (`actions.work_items.recovery`) | Not enrolled. Use it when you need fenced claims, reviewed retry/replay or delivery receipts. |
+
+Queue names always derive from `FRB_RUN_ID`. An explicit `RC_WORKITEM_QUEUE_NAME`
+that disagrees with the ladder is an error, so roles cannot drift into
+`queue_output_output`.
+
+## Recovery limits
+
+`RecoverOrphanedItems` (or the Assistant's *Recover + resume*) returns
+reservations older than `FRB_ORPHAN_MINUTES` (default 30) to `PENDING` in **this
+run's** DB, then you resume by re-running the pipeline with the same
+`FRB_RUN_ID`. Seed and Producer are idempotent, so only pending work is consumed.
+
 ```bash
-rcc run -t Reporter -e devdata/env-sqlite-for-reporter.json
+FRB_RUN_ID=demo-1 FRB_CONFIRM_WORKERS_STOPPED=1 FRB_ORPHAN_MINUTES=0 rcc run --dev -t RecoverOrphanedItems --silent
+FRB_RUN_ID=demo-1 scripts/run_pipeline.sh
 ```
 
-Run the interactive assistant:
-```bash
-rcc run -t AssistantOrg
+* Ordinary claims have no fencing. A worker that is slow but alive can still
+  finish after takeover; its late result shows up as a superseded attempt and its
+  archive is not undone. Recover only after **every** worker of the run has
+  exited (hence `FRB_CONFIRM_WORKERS_STOPPED=1`).
+* Failed items are not retried automatically. `APPLICATION` failures are marked
+  `retryable` in the report for an operator or a future fenced recovery queue.
+* Recoveries are recorded in `recoveries.jsonl` and shown in the report and dashboard.
+
+## Acceptance suite
+
+`scripts/acceptance.sh` builds local fixture git repos of uneven size (some
+carry several MB of random data) and runs real `rcc run` processes. No GitHub
+or network access is needed. Each scenario is checked independently of the
+Reporter's own verdict (`tests/acceptance_checks.py`):
+
+| Scenario | Proves |
+|---|---|
+| `mixed` | 14 rows (9 valid, 2 failing, 3 malformed/duplicate) across 3 workers: overlapping attempts, uneven work, more items than workers, business vs. application failures, rejections, re-hashed readable archives after the workers exited, final archive contents, no fake-token leak |
+| `empty` | zero work: consumers skipped, still reconciled as complete |
+| `interrupted` | one worker SIGKILLed mid-clone, another crashes after publishing a result: reported `incomplete` with still-reserved claims; after recovery + resume, `success` with one superseded and one abandoned attempt, no lost or duplicate results |
+| `malformed` | an item without identity fails with no output and is still accounted (`unexpected`), so the run stays incomplete |
+
+Fault hooks (`fetchbot/faults.py`) only work with `FRB_ALLOW_FAULT_INJECTION=1`,
+which only the acceptance script sets.
+
+## CI
+
+* `.github/workflows/ci.yaml`: every push and PR builds the RCC environment, runs
+  the unit tests and the acceptance suite in one job, and uploads reports,
+  dashboards and logs.
+* `.github/workflows/fetch-repos.yaml`: manual run for a real org. One job, local
+  workers, optional JATT capsule, report summary and run artifacts. There is no
+  ARC matrix: it would need a qualified shared queue service and shared artifact
+  storage.
+
+Both pin and checksum-verify RCC v18.20.2. No Docker image or compose stack is involved: the ARC runner option only needs `rcc`, `git` and `bash` on the runner.
+
+## JATT capsules
+
+`rcc run -t JATT` packs a *complete* run into a
+[Josh's All the Things](https://github.com/joshyorko/josh-all-the-things) haul:
+verified repositories under `repos/<org>/<repo>/`, the reconciliation evidence,
+and this robot's source. JAT runs from a commit-pinned checkout in **its own**
+RCC environment (`rcc task script -r <jat>/robot.yaml -- ./jat build … --json`)
+and the haul is verified with `jat inspect`. The receipt is in
+`final/jatt/receipt.json` and the dashboard links the capsule.
+
+`FRB_JATT_RCC_ENVIRONMENT=auto|required` would also embed this robot's RCC
+Environment Artifact (`.rcca`). JAT currently requires RCC exactly v18.20.0,
+while this `conda.yaml` uses `rcc.uv-version` (v18.20.1+), so that option fails
+fast with an explanation until the pins line up.
+
+## Assistant
+
+`rcc run -t AssistantOrg` opens an RPA.Assistant (flet) window:
+
+1. **Setup:** org, worker slider, options, preflight (RCC version, token, state dir), recent runs.
+2. **Running:** stage stepper, queue progress bar and tiles, what every worker is cloning right now, cancel.
+3. **Results:** verdict, accounting tiles, items needing attention, open dashboard or archive, *Recover + resume* for incomplete runs.
+
+On Linux sessions without `DISPLAY`, flet serves the UI in the browser;
+`flet-web` and a compatible FastAPI are pinned so nothing installs at runtime.
+`ASSISTANT_HEADLESS=1` (or `CI=true`) runs the pipeline without a window.
+
+## Layout
+
+```text
+tasks.py                 producer / consumer / reporter / dashboard tasks
+fetchbot/config.py       run dir, queue ladder, per-role adapter env
+fetchbot/reconcile.py    pure accounting (unit-tested)
+fetchbot/artifacts.py    deterministic archives, digests, verification
+fetchbot/launch.py       per-launch Robocorp log dirs
+fetchbot/seed.py, queues.py, github.py, faults.py, jatt.py
+dashboard/               report -> self-contained HTML dashboard
+assistant.py             RPA.Assistant UI
+scripts/run_pipeline.sh  the orchestrator (local, CI, Assistant)
+scripts/acceptance.sh, scripts/make_fixtures.sh, tests/
 ```
-
-To activate the environment for development:
-```bash
-rcc ht vars
-```
-
-## Configuration
-
-Environment variables for each adapter:
-
-### SQLite
-```json
-{
-  "RC_WORKITEM_ADAPTER": "robocorp_adapters_custom._sqlite.SQLiteAdapter",
-  "RC_WORKITEM_DB_PATH": "devdata/work_items.db",
-  "RC_WORKITEM_QUEUE_NAME": "my_queue"
-}
-```
-
-### Redis
-```json
-{
-  "RC_WORKITEM_ADAPTER": "robocorp_adapters_custom._redis.RedisAdapter",
-  "REDIS_HOST": "localhost",
-  "REDIS_PORT": "6379",
-  "RC_WORKITEM_QUEUE_NAME": "my_queue"
-}
-```
-
-### MongoDB/DocumentDB
-```json
-{
-  "RC_WORKITEM_ADAPTER": "robocorp_adapters_custom._docdb.DocumentDBAdapter",
-  "DOCDB_HOSTNAME": "localhost",
-  "DOCDB_PORT": "27017",
-  "DOCDB_USERNAME": "user",
-  "DOCDB_PASSWORD": "password",
-  "DOCDB_DATABASE": "workitems"
-}
-```
-
-## Project Structure
-
-```
-├── tasks.py                 # Main producer/consumer/reporter tasks
-├── assistant.py             # Interactive GUI launcher
-├── robot.yaml               # Task definitions
-├── conda.yaml               # Python dependencies
-├── docker-compose.yml       # Redis & MongoDB services
-├── devdata/                 # Environment configs & test data
-│   ├── env-sqlite-*.json    # SQLite adapter configs
-│   ├── env-redis-*.json     # Redis adapter configs
-│   └── env-docdb-*.json     # MongoDB adapter configs
-├── scripts/                 # Helper utilities
-│   ├── seed_sqlite_db.py    # Seed SQLite with test data
-│   ├── seed_redis_db.py     # Seed Redis with test data
-│   └── seed_docdb.py        # Seed MongoDB with test data
-└── dashboard/               # Dashboard generation
-```
-
-## GitHub Actions
-
-The included workflow supports matrix-based parallel execution with caching for faster builds. Each consumer job processes a shard of work items independently.
-
-## Documentation Resources
-
-* [robocorp-adapters-custom](https://pypi.org/project/robocorp-adapters-custom/) - Custom work item adapters
-* [RCC Documentation](https://github.com/joshyorko/rcc/blob/master/docs/README.md)
-* [Robocorp Documentation](https://robocorp.com/docs) - RPA patterns and examples
-* [Robocorp Work Items](https://sema4.ai/docs/automation/python/robocorp/robocorp-workitems)
-

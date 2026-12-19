@@ -1,37 +1,43 @@
 # For more details on the format and content:
 # https://github.com/joshyorko/rcc/blob/master/docs/recipes.md#what-is-in-robotyaml
+#
+# Shared-queue workers (one host / one CI job, one SQLite DB per run outside output/):
+#   FRB_ORG=<org> FRB_MAX_WORKERS=4 scripts/run_pipeline.sh
+# or step by step with the same FRB_RUN_ID in every process:
+#   rcc run -t Seed --silent        # FRB_ORG=<org> or FRB_INPUT_FILE=<payload.json>
+#   rcc run -t Producer --silent
+#   rcc run -t QueueStatus --silent # writes <run>/pending-repos.txt
+#   FRB_WORKER_ID=worker-1 rcc run -t Consumer --silent &   # x min(max_workers, pending)
+#   wait
+#   rcc run -t Reporter --silent    # exits non-zero unless the run reconciles complete
 
 tasks:
+  Seed:
+    shell: python -m fetchbot.seed
   Producer:
-    shell: python -m robocorp.tasks run tasks.py -t producer 
+    shell: python -m fetchbot.launch producer
+  QueueStatus:
+    shell: python -m fetchbot.queues status
   Consumer:
-    shell: python -m robocorp.tasks run tasks.py -t consumer
+    shell: python -m fetchbot.launch consumer
   Reporter:
-    shell: python -m robocorp.tasks run tasks.py -t reporter 
-  GenerateConsolidatedDashboard:
-    shell: python -m robocorp.tasks run generate_consolidated_dashboard.py -t generate_consolidated_dashboard
+    shell: python -m fetchbot.launch reporter
+  Dashboard:
+    shell: python -m fetchbot.launch dashboard
+  JATT:  # fetch an org (or reuse FRB_RUN_ID) and pack it into a Josh's All the Things capsule
+    shell: python -m fetchbot.jatt
   AssistantOrg:
     shell: python -m robocorp.tasks run assistant.py -t assistant_org
 
-
-
-
 devTasks:
-  SeedSQLiteDB:
-    shell: python scripts/seed_sqlite_db.py
-  SeedRedisDB:
-    shell: python scripts/seed_redis_db.py
-  SeedDocDB:
-    shell: python scripts/seed_docdb.py
-  CheckSQLiteDB:
-    shell: python scripts/check_sqlite_db.py
+  InspectQueue:
+    shell: python -m fetchbot.queues inspect
   RecoverOrphanedItems:
-    shell: python scripts/recover_orphaned_items.py
-  DiagnoseReporterIssue:
-    shell: python scripts/diagnose_reporter_issue.py
-
-  ListWorkItems:
-    shell: python -m robocorp.tasks run scripts/listworkitems.py -t list_work_items
+    shell: python -m fetchbot.queues recover
+  UnitTests:
+    shell: python -m unittest discover -s tests -v
+  InjectMalformedItem:  # acceptance only; requires FRB_ALLOW_FAULT_INJECTION=1
+    shell: python -m fetchbot.queues inject-malformed
 
 environmentConfigs:
   - environment_windows_amd64_freeze.yaml

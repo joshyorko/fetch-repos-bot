@@ -1,0 +1,12 @@
+# Only used for Robocorp log configuration (the robot environment is conda.yaml).
+[tool.robocorp.log]
+# Keep per-attempt Robocorp logs small: log calls into these helpers, not every
+# loop iteration inside them (archiving iterates over every file of a repo).
+log_filter_rules = [
+    { name = "fetchbot.artifacts", kind = "log_on_project_call" },
+    { name = "fetchbot.reconcile", kind = "log_on_project_call" },
+    { name = "fetchbot.faults", kind = "log_on_project_call" },
+    { name = "dashboard", kind = "log_on_project_call" },
+    { name = "git", kind = "exclude" },
+    { name = "jinja2", kind = "exclude" },
+]

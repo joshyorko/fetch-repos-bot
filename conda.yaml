@@ -1,24 +1,37 @@
-# For more details on the format and content:
-# https://github.com/joshyorko/rcc/blob/master/docs/recipes.md#what-is-in-condayaml
+# RCC schema-v1 provider plan (RCC v18.20.1+), Python/PyPI-only shorthand:
+# uv-runtime stages the exact Python, uv installs the PyPI layer.
+# https://github.com/joshyorko/rcc/blob/master/docs/package-providers.md
 # Tip: Adding a link to the release notes of the packages helps maintenance and security.
-
-#channels:
-#  - conda-forge
-#
-dependencies:
-  - python=3.12.11
-  - uv=0.10.2
-  - pip:
-      - robocorp==3.0.0 # https://pypi.org/project/robocorp
-      - robocorp-truststore==0.9.1 # https://pypi.org/project/robocorp-truststore
-      - rpaframework-assistant==5.0.0 # https://pypi.org/project/rpaframework-assistant
-      - requests==2.32.5 # https://pypi.org/project/requests
-      - gitpython==3.1.46 # https://pypi.org/project/GitPython
-      - pandas==2.3.3 # https://pypi.org/project/pandas
-      - beautifulsoup4==4.14.3 # https://pypi.org/project/beautifulsoup4
-      - jinja2==3.1.6 # https://pypi.org/project/Jinja2
-      - redis==7.1.0 # https://pypi.org/project/redis
-      - psycopg2-binary==2.9.11 # https://pypi.org/project/psycopg2-binary
-      - SQLAlchemy==2.0.45 # https://pypi.org/project/SQLAlchemy
-      - pymongo==4.15.5 # https://pypi.org/project/pymongo
-      - robocorp-adapters-custom==0.1.4 # https://pypi.org/project/robocorp-adapters-custom
+dependencies: rcc-provider-plan-v1
+rcc:
+  schema-version: 1
+  package-managers: {conda: uv-runtime, pypi: uv}
+  uv-version: "0.14.0"
+  dependencies:
+    - python=3.12.16
+    - pip:
+        # Task runner + logging. robocorp-tasks injects truststore at startup so HTTPS
+        # (GitHub API, clones via requests/git helpers) uses the OS certificate store.
+        - robocorp-tasks==4.1.1 # https://pypi.org/project/robocorp-tasks
+        - robocorp-log==3.1.7 # https://pypi.org/project/robocorp-log
+        - robocorp-truststore==0.9.1 # https://pypi.org/project/robocorp-truststore
+        # Work items SDK; the default SQLite adapter needs nothing else.
+        # Multi-host adapters need their client pinned here too (RCC layers take no
+        # pip extras): RedisAdapter -> redis, DocumentDBAdapter -> pymongo + dnspython.
+        # https://github.com/joshyorko/actions/tree/actions-work-items-0.6.1/work-items
+        - actions-work-items==0.6.1 # https://pypi.org/project/actions-work-items
+        # Redacted logs, progress checkpoints, payload validation / error translation
+        # https://github.com/joshyorko/actions/tree/community/robot-utils
+        - actions-robot-utils==0.1.0 # https://pypi.org/project/actions-robot-utils
+        # Producer (GitHub API) and consumer (clone)
+        - requests==2.34.2 # https://pypi.org/project/requests
+        - gitpython==3.2.1 # https://pypi.org/project/GitPython
+        # Dashboard
+        - jinja2==3.1.6 # https://pypi.org/project/Jinja2
+        # Assistant UI. flet treats a Linux session without DISPLAY as a server and
+        # switches to web mode, which would pip-install flet-web + the newest FastAPI
+        # at runtime; flet-web 0.82.2 passes `openapi_prefix`, removed in FastAPI
+        # 0.145.0. Pinning both keeps the holotree immutable and the UI working.
+        - rpaframework-assistant==7.0.0 # https://pypi.org/project/rpaframework-assistant
+        - flet-web==0.82.2 # https://pypi.org/project/flet-web
+        - fastapi==0.144.0 # https://pypi.org/project/fastapi  (last release accepting openapi_prefix)

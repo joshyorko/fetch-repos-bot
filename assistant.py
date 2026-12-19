@@ -1,627 +1,544 @@
-from pathlib import Path
-from robocorp import workitems
-from robocorp.tasks import get_output_dir, task
-import shutil
-import os
-from git import Repo
-from git.exc import GitCommandError
+"""Fetch Repos Bot Assistant: a guided launcher + live monitor (RPA.Assistant on flet).
+
+Screens
+  1. Setup     org, worker count, options, preflight checks, recent runs
+  2. Running   stage stepper, live queue progress, per-worker activity, cancel
+  3. Results   verdict, accounting tiles, top failures, open dashboard / archive,
+               recover + resume when a run is incomplete
+
+The pipeline itself is scripts/run_pipeline.sh (the same path CI uses); the UI
+never touches business records. It only reads queue counts from the run's
+SQLite DB through the SDK and the per-attempt log headers.
+
+Headless: ASSISTANT_HEADLESS=1 (or CI=true) runs the pipeline for FRB_ORG /
+FRB_INPUT_FILE without a window. Linux sessions without DISPLAY open in the
+browser (flet web mode; flet-web and FastAPI are pinned in conda.yaml).
+"""
+
+from __future__ import annotations
+
 import json
-import time
+import os
+import re
+import shutil
+import signal
 import subprocess
-from typing import Dict, List, Optional, Tuple
-import sys
-from types import SimpleNamespace
+import threading
+import time
+import traceback
+import webbrowser
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 
-try:
-    # Assistant is optional at runtime; import guarded to avoid breaking existing tasks if dependency missing.
-    from RPA.Assistant import Assistant  # Provided by rpaframework-assistant
-    from RPA.Assistant.flet_client import TimeoutException
-except ImportError:  # pragma: no cover - defensive
-    Assistant = None  # type: ignore
-    TimeoutException = Exception  # type: ignore
+from robocorp.tasks import task
 
-# Import utility functions and fixtures from tools module
-from scripts.tools import (
-    task_context,
-    manage_consumer_directory,
-    measure_task_time,
-    handle_task_errors,
-    get_org_name,
-    repos,
-)
+try:  # optional at import time so headless runs and tests need no UI stack
+    from RPA.Assistant.types import Size
+except ImportError:  # pragma: no cover
+    from enum import Enum
 
-HEADLESS_FLAGS = {"1", "true", "yes", "on"}
+    class Size(Enum):
+        Small, Medium, Large = "small", "medium", "large"
+
+ROOT = Path(__file__).resolve().parent
+PIPELINE = ROOT / "scripts" / "run_pipeline.sh"
+STATE_DIR = Path(os.getenv("FRB_STATE_DIR") or ROOT / ".fetch-repos").resolve()
+ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+STAGES = [("seed", "Seed"), ("producer", "Produce"), ("consumers", "Consume"), ("reporter", "Reconcile")]
+JATT_STAGE = ("jatt", "JATT capsule")
+GREEN, RED, AMBER, ORANGE, BLUE, GREY = "#0aac23", "#dc3c3d", "#f2a600", "#f18a59", "#257de0", "#9aa0a6"
+VERDICT_UI = {
+    "success": ("check_circle", GREEN, "Success", "Every repository was archived and verified."),
+    "completed_with_failures": ("warning_amber", ORANGE, "Completed with failures",
+                                "Every repository is accounted for; some failed or were rejected."),
+    "incomplete": ("report_problem", RED, "Incomplete",
+                   "Some work is unaccounted for (interrupted or cancelled)."),
+}
 
 
-def is_headless_environment() -> bool:
-    """Detect whether the assistant should skip launching a UI."""
+def _headless() -> bool:
+    flag = (os.getenv("ASSISTANT_HEADLESS") or os.getenv("RC_ASSISTANT_HEADLESS") or "").lower()
+    return flag in {"1", "true", "yes", "on"} or os.getenv("CI", "").lower() in {"1", "true"}
 
-    forced = os.environ.get("ASSISTANT_HEADLESS") or os.environ.get(
-        "RC_ASSISTANT_HEADLESS"
-    )
-    if forced and forced.strip().lower() in HEADLESS_FLAGS:
-        return True
 
-    # CI environments often set CI=1
-    if os.environ.get("CI", "").strip().lower() in HEADLESS_FLAGS:
-        return True
+def _open(path: Path) -> None:
+    if path.exists():
+        webbrowser.open(path.resolve().as_uri())
 
-    # If no display is available on Unix-like systems, assume headless
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        return True
 
-    return False
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def _rcc() -> str | None:
+    return os.getenv("RCC") or shutil.which("rcc")
+
+
+def recent_runs(limit: int = 5) -> list[dict]:
+    runs = []
+    root = STATE_DIR / "runs"
+    if not root.exists():
+        return runs
+    for run in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
+        report = run / "final" / "report.json"
+        verdict = None
+        if report.exists():
+            try:
+                verdict = json.loads(report.read_text()).get("verdict")
+            except ValueError:
+                verdict = None
+        runs.append({"run_id": run.name, "verdict": verdict, "dir": run,
+                     "when": datetime.fromtimestamp(run.stat().st_mtime).strftime("%b %d %H:%M")})
+    return runs
+
+
+@dataclass
+class RunState:
+    run_id: str = ""
+    org: str = ""
+    workers: int = 4
+    started: float = 0.0
+    stage: str = "idle"
+    stage_detail: str = ""
+    stats: dict = field(default_factory=dict)
+    activity: list = field(default_factory=list)
+    report: dict | None = None
+    error: str | None = None
+    cancelled: bool = False
+    proc: subprocess.Popen | None = None
+
+    @property
+    def run_dir(self) -> Path:
+        return STATE_DIR / "runs" / self.run_id
+
+
+class Monitor:
+    """Read-only view of a running pipeline (queue counts + worker activity)."""
+
+    def __init__(self, state: RunState):
+        self.state = state
+        self._adapter = None
+
+    def _queue(self):
+        db = self.state.run_dir / "workitems.db"
+        if self._adapter is None and db.exists():
+            from actions.work_items import SQLiteAdapter
+            from fetchbot.config import load  # noqa: F401  (import check only)
+
+            base = "fetch_repos_" + re.sub(r"[^A-Za-z0-9_]", "_", self.state.run_id)
+            self._adapter = (SQLiteAdapter(db_path=str(db), queue_name=f"{base}_repos",
+                                           output_queue_name=f"{base}_results",
+                                           files_dir=str(self.state.run_dir / "work_item_files")),
+                             f"{base}_repos")
+        return self._adapter
+
+    def poll(self) -> None:
+        stages = self.state.run_dir / "stages.log"
+        if stages.exists():
+            lines = stages.read_text().strip().splitlines()
+            if lines:
+                _, _, text = lines[-1].partition(" ")
+                self.state.stage, _, self.state.stage_detail = text.partition(" ")
+        try:
+            queue = self._queue()
+            if queue:
+                adapter, name = queue
+                self.state.stats = adapter.get_queue_stats(name)
+        except Exception:  # noqa: BLE001  (DB busy/locked: keep last value)
+            pass
+        activity = []
+        for worker in sorted((self.state.run_dir / "logs").glob("worker-*")):
+            logs = sorted(worker.glob("launch-*/items/*.log"), key=lambda p: p.stat().st_mtime)
+            if not logs:
+                activity.append((worker.name, "starting…", None))
+                continue
+            latest = logs[-1]
+            try:
+                with open(latest, encoding="utf-8") as fh:
+                    header = json.loads(fh.readline())
+                    finished = any("finished status=" in line for line in fh)
+            except (OSError, ValueError):
+                continue
+            label = header.get("repo_key") or "?"
+            age = time.time() - latest.stat().st_mtime
+            activity.append((worker.name, label if not finished else f"idle after {label}",
+                             None if finished else age))
+        self.state.activity = activity
+
+
+class FetchReposAssistant:
+    def __init__(self):
+        from RPA.Assistant import Assistant
+
+        self.ui = Assistant()
+        self.lock = threading.RLock()
+        self.state = RunState()
+        self.dialog_open = False  # refresh_dialog() only works once run_dialog() opened a page
+        self.form = {"org": os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "",
+                     "workers": int(os.getenv("FRB_MAX_WORKERS", "4")),
+                     "require_success": False, "open_dashboard": True, "jatt": False}
+
+    # ----------------------------------------------------------------- shared bits
+    def _render(self, build) -> None:
+        with self.lock:
+            try:
+                self.ui.clear_dialog()
+                build()
+            except Exception:  # noqa: BLE001  (never leave a blank window)
+                self.ui.clear_dialog()
+                self.ui.add_heading("Something went wrong")
+                self.ui.add_text(traceback.format_exc()[-1500:], size=Size.Small)
+                self.ui.add_button("Back to start", lambda: self.show_setup())
+            if self.dialog_open:
+                self.ui.refresh_dialog()
+
+    def _status_line(self, icon: str, color: str, text: str, size=None) -> None:
+        self.ui.open_row()
+        self.ui.add_flet_icon(icon, color=color, size=22)
+        self.ui.add_text(text, size=size or Size.Medium)
+        self.ui.close_row()
+
+    def _tile(self, label: str, value, color: str) -> None:
+        self.ui.open_container(padding=10, margin=4, width=128, background_color=f"{color}22")
+        self.ui.open_column()
+        self.ui.add_text(str(value), size=Size.Large)
+        self.ui.add_text(label, size=Size.Small)
+        self.ui.close_column()
+        self.ui.close_container()
+
+    # ----------------------------------------------------------------- setup
+    def preflight(self) -> list[tuple[str, str, str]]:
+        checks = []
+        rcc = _rcc()
+        if rcc:
+            try:
+                version = subprocess.run([rcc, "version"], capture_output=True, text=True,
+                                         timeout=20).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                version = "unknown"
+            ok = bool(re.match(r"v(\d+)\.(\d+)", version)) and tuple(
+                map(int, re.match(r"v(\d+)\.(\d+)", version).groups())) >= (18, 20)
+            checks.append(("check_circle" if ok else "warning_amber", GREEN if ok else AMBER,
+                           f"RCC {version}" + ("" if ok else " (need ≥ v18.20.1)")))
+        else:
+            checks.append(("error", RED, "rcc not found on PATH"))
+        token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+        checks.append(("key", GREEN, "GitHub token found (private repos + higher rate limit)")
+                      if token else ("key_off", AMBER, "No GITHUB_TOKEN: public repos only, 60 API calls/hour"))
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            checks.append(("storage", GREEN, f"State dir {STATE_DIR}"))
+        except OSError as exc:
+            checks.append(("error", RED, f"State dir not writable: {exc}"))
+        cpus = os.cpu_count() or 2
+        checks.append(("speed", BLUE, f"{cpus} CPUs · workers clone concurrently from one shared queue"))
+        return checks
+
+    def show_setup(self) -> None:
+        def build():
+            ui = self.ui
+            ui.open_navbar(title="Fetch Repos Bot")
+            ui.add_flet_icon("hub", color="white", size=26)
+            ui.close_navbar()
+            ui.add_heading("Archive a GitHub organization", size=Size.Large)
+            ui.add_text("Workers reserve repositories from one shared queue, so a slow repo never "
+                        "blocks the others. Every repo is reconciled before the run counts as done.",
+                        size=Size.Small)
+            ui.add_text_input("org", label="Organization or user", placeholder="e.g. robocorp",
+                              default=self.form["org"], required=True,
+                              validation=lambda v: None if ORG_RE.match(v or "") else
+                              "Use a GitHub org/user name (letters, digits, hyphens)")
+            cap = max(2, min(16, (os.cpu_count() or 2) * 2))
+            ui.add_text("Parallel workers", size=Size.Small)
+            ui.add_slider("workers", slider_min=1, slider_max=cap, steps=cap - 1,
+                          default=min(self.form["workers"], cap), decimals=0,
+                          thumb_text="{value} workers")
+            ui.add_checkbox("require_success", "Treat any failed repository as a failed run",
+                            default=self.form["require_success"])
+            ui.add_checkbox("open_dashboard", "Open the dashboard when the run finishes",
+                            default=self.form["open_dashboard"])
+            ui.add_checkbox("jatt", "Pack the result into a JATT capsule (Josh's All the Things)",
+                            default=self.form["jatt"])
+            ui.add_heading("Preflight", size=Size.Small)
+            for icon, color, text in self.preflight():
+                self._status_line(icon, color, text, size=Size.Small)
+            runs = recent_runs()
+            if runs:
+                ui.add_heading("Recent runs", size=Size.Small)
+                for run in runs:
+                    icon, color, label, _ = VERDICT_UI.get(run["verdict"],
+                                                           ("pending", GREY, "No report", ""))
+                    ui.open_row()
+                    ui.add_flet_icon(icon, color=color, size=20)
+                    ui.add_text(f"{run['run_id']} · {label} · {run['when']}", size=Size.Small)
+                    if (run["dir"] / "dashboard.html").exists():
+                        ui.add_button("Dashboard", lambda d=run["dir"]: _open(d / "dashboard.html"))
+                    ui.close_row()
+            ui.open_row()
+            ui.add_next_ui_button("Start run", self.start)
+            ui.add_button("Close", lambda: ui.close_dialog())
+            ui.close_row()
+
+        self._render(build)
+
+    # ----------------------------------------------------------------- running
+    def start(self, form: dict) -> None:
+        org = (form.get("org") or "").strip()
+        if not ORG_RE.match(org):
+            self.form["org"] = org
+            self.show_setup()
+            return
+        self.form.update(org=org, workers=int(float(form.get("workers") or 4)),
+                         require_success=bool(form.get("require_success")),
+                         open_dashboard=bool(form.get("open_dashboard")),
+                         jatt=bool(form.get("jatt")))
+        self.state = RunState(run_id=f"run-{datetime.utcnow():%Y%m%dT%H%M%SZ}-{org.lower()[:20]}",
+                              org=org, workers=self.form["workers"], started=time.time())
+        threading.Thread(target=self._run, args=(dict(os.environ),), daemon=True).start()
+        self.show_running()
+
+    def _pipeline_env(self, base: dict) -> dict:
+        env = {k: v for k, v in base.items()
+               if not k.startswith(("RC_WORKITEM_", "FRB_INPUT_FILE"))}
+        env.update(FRB_RUN_ID=self.state.run_id, FRB_STATE_DIR=str(STATE_DIR), FRB_ORG=self.state.org,
+                   FRB_MAX_WORKERS=str(self.state.workers),
+                   FRB_REQUIRE_SUCCESS="1" if self.form["require_success"] else "0")
+        return env
+
+    def _run(self, base_env: dict, resume: bool = False) -> None:
+        state = self.state
+        monitor = Monitor(state)
+        try:
+            state.run_dir.mkdir(parents=True, exist_ok=True)
+            console = open(state.run_dir / "assistant-pipeline.log", "a")
+            state.proc = subprocess.Popen(["bash", str(PIPELINE)], cwd=ROOT, env=self._pipeline_env(base_env),
+                                          stdout=console, stderr=subprocess.STDOUT, start_new_session=True)
+            while state.proc.poll() is None:
+                monitor.poll()
+                self.show_running()
+                time.sleep(1.0)
+            monitor.poll()
+            if state.cancelled:
+                self._reconcile_after_cancel(base_env)
+            report = state.run_dir / "final" / "report.json"
+            if report.exists():
+                state.report = json.loads(report.read_text())
+                if self.form["jatt"] and state.report["complete"] and not state.cancelled:
+                    self._pack_jatt(base_env)
+                    state.report = json.loads(report.read_text())
+            else:
+                state.error = f"Pipeline exited {state.proc.returncode} without a report. " \
+                              f"See {state.run_dir / 'assistant-pipeline.log'}"
+        except Exception:  # noqa: BLE001
+            state.error = traceback.format_exc()[-1200:]
+        self.show_results()
+        if state.report and self.form["open_dashboard"]:
+            _open(state.run_dir / "dashboard.html")
+
+    def _pack_jatt(self, base_env: dict) -> None:
+        """Run the JATT task for this (reconciled) run in its own RCC process."""
+        state = self.state
+        state.stage, state.stage_detail = "jatt", "building capsule with JAT (first run builds JAT's environment)…"
+        self.show_running()
+        rcc = _rcc()
+        log = open(state.run_dir / "logs" / "console" / "jatt.log", "w")
+        proc = subprocess.Popen([rcc, "run", "-r", str(ROOT / "robot.yaml"), "-t", "JATT", "--silent"],
+                                cwd=ROOT, env=self._pipeline_env(base_env), stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        state.proc = proc
+        while proc.poll() is None:
+            self.show_running()
+            time.sleep(1.0)
+        if proc.returncode != 0:
+            state.error = f"JATT failed (rc={proc.returncode}); see {state.run_dir / 'logs/console/jatt.log'}"
+
+    def cancel(self) -> None:
+        proc = self.state.proc
+        if not proc or proc.poll() is not None:
+            return
+        self.state.cancelled = True
+        self.state.stage_detail = "cancelling…"
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            for _ in range(100):
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def _reconcile_after_cancel(self, base_env: dict) -> None:
+        """Run the Reporter anyway so the cancelled run is explicitly accounted for."""
+        rcc = _rcc()
+        if rcc:
+            subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "-t", "Reporter", "--silent"],
+                           cwd=ROOT, env=self._pipeline_env(base_env), capture_output=True, timeout=900)
+
+    def show_running(self) -> None:
+        s = self.state
+
+        def build():
+            ui = self.ui
+            ui.open_navbar(title=f"Fetch Repos Bot · {s.org}")
+            ui.add_flet_icon("sync", color="white", size=26)
+            ui.close_navbar()
+            ui.add_heading(f"Archiving {s.org}", size=Size.Large)
+            ui.add_text(f"Run {s.run_id} · {_duration(time.time() - s.started)} elapsed", size=Size.Small)
+            stages = STAGES + ([JATT_STAGE] if self.form.get("jatt") else [])
+            order = [k for k, _ in stages]
+            current = s.stage if s.stage in order else ("reporter" if s.stage == "done" else "seed")
+            ui.open_row()
+            for key, label in stages:
+                idx, cur = order.index(key), order.index(current)
+                done = idx < cur or (s.stage == "done" and key != "jatt")
+                icon, color = (("check_circle", GREEN) if done else
+                               ("hourglass_top", BLUE) if idx == cur else ("radio_button_unchecked", GREY))
+                ui.open_container(padding=6, margin=2)
+                ui.open_row()
+                ui.add_flet_icon(icon, color=color, size=20)
+                ui.add_text(label, size=Size.Small)
+                ui.close_row()
+                ui.close_container()
+            ui.close_row()
+            st = s.stats or {}
+            total = st.get("total", 0)
+            finished = st.get("done", 0) + st.get("failed", 0)
+            ui.add_loading_bar("progress", width=560, bar_height=14, color=BLUE,
+                               value=(finished / total) if total else None,
+                               tooltip=f"{finished}/{total} repositories")
+            ui.open_row()
+            self._tile("Queued", st.get("pending", "—"), GREY)
+            self._tile("In progress", st.get("in_progress", "—"), BLUE)
+            self._tile("Done", st.get("done", "—"), GREEN)
+            self._tile("Failed", st.get("failed", "—"), RED)
+            ui.close_row()
+            if s.activity:
+                ui.add_heading("Workers", size=Size.Small)
+                for worker, what, age in s.activity:
+                    busy = age is not None
+                    self._status_line("hourglass_top" if busy else "pending", BLUE if busy else GREY,
+                                      f"{worker}: {what}" + (f" ({_duration(age)})" if busy else ""),
+                                      size=Size.Small)
+            elif s.stage in {"seed", "producer"}:
+                ui.add_text("Listing repositories and recording the expected set…", size=Size.Small)
+            if s.stage_detail:
+                ui.add_text(s.stage_detail, size=Size.Small)
+            ui.open_row()
+            ui.add_button("Cancel run", lambda: threading.Thread(target=self.cancel, daemon=True).start())
+            if (s.run_dir / "logs").exists():
+                ui.add_button("Open logs folder", lambda: _open(s.run_dir / "logs"))
+            ui.close_row()
+
+        self._render(build)
+
+    # ----------------------------------------------------------------- results
+    def recover_and_resume(self) -> None:
+        """Return orphaned reservations to the queue, then continue the same run."""
+        base_env = dict(os.environ)
+        env = self._pipeline_env(base_env)
+        env.update(FRB_CONFIRM_WORKERS_STOPPED="1", FRB_ORPHAN_MINUTES="0")
+        rcc = _rcc()
+        if rcc:
+            subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "--dev", "-t",
+                            "RecoverOrphanedItems", "--silent"], cwd=ROOT, env=env,
+                           capture_output=True, timeout=600)
+        self.state.report, self.state.error, self.state.cancelled = None, None, False
+        self.state.started = time.time()
+        threading.Thread(target=self._run, args=(base_env, True), daemon=True).start()
+        self.show_running()
+
+    def show_results(self) -> None:
+        s = self.state
+
+        def build():
+            ui = self.ui
+            ui.open_navbar(title=f"Fetch Repos Bot · {s.org}")
+            ui.add_flet_icon("inventory_2", color="white", size=26)
+            ui.close_navbar()
+            if s.error and not s.report:
+                self._status_line("error", RED, "The run did not produce a report", size=Size.Large)
+                ui.add_text(s.error, size=Size.Small)
+            else:
+                r = s.report
+                icon, color, title, blurb = VERDICT_UI[r["verdict"]]
+                ui.open_container(padding=14, margin=4, background_color=f"{color}22")
+                ui.open_row()
+                ui.add_flet_icon(icon, color=color, size=48)
+                ui.open_column()
+                ui.add_heading(title, size=Size.Large)
+                ui.add_text(blurb + (" (cancelled)" if s.cancelled else ""), size=Size.Small)
+                ui.close_column()
+                ui.close_row()
+                ui.close_container()
+                c = r["counts"]
+                ui.open_row()
+                self._tile("Expected", c["expected"], GREY)
+                self._tile("Succeeded", c["succeeded"], GREEN)
+                self._tile("Failed", c["failed"], RED)
+                self._tile("Rejected", c["rejected"], ORANGE)
+                ui.close_row()
+                ui.open_row()
+                self._tile("Unfinished", c["unfinished"], AMBER)
+                self._tile("Missing", c["missing"] + c["unexpected"], RED)
+                self._tile("Workers", len(r.get("workers", [])), BLUE)
+                self._tile("Archive", f"{(r.get('final_archive') or {}).get('repositories', 0)} repos", BLUE)
+                ui.close_row()
+                if r.get("jatt"):
+                    self._status_line("luggage", BLUE, f"JATT capsule: {r['jatt']['repositories']} repos · "
+                                      f"sha256 {r['jatt']['sha256'][:16]}…", size=Size.Small)
+                elif s.error:
+                    self._status_line("warning_amber", AMBER, s.error, size=Size.Small)
+                problems = [i for i in r["identities"] if i["status"] not in {"succeeded"}][:6]
+                if problems:
+                    ui.add_heading("Needs attention", size=Size.Small)
+                    for p in problems:
+                        self._status_line("error" if p["status"] in {"failed", "missing", "unexpected"}
+                                          else "warning_amber", RED if p["status"] == "failed" else AMBER,
+                                          f"{p['repo_key']}: {p['status']} {p.get('reason') or ''}",
+                                          size=Size.Small)
+                ui.open_row()
+                ui.add_button("Open dashboard", lambda: _open(s.run_dir / "dashboard.html"))
+                ui.add_button("Open archive folder", lambda: _open(s.run_dir / "final"))
+                if r.get("jatt"):
+                    ui.add_button("Open JATT capsule", lambda: _open(s.run_dir / "final" / "jatt"))
+                if r["verdict"] == "incomplete":
+                    ui.add_button("Recover + resume",
+                                  lambda: threading.Thread(target=self.recover_and_resume, daemon=True).start())
+                ui.close_row()
+            ui.open_row()
+            ui.add_button("New run", lambda: self.show_setup())
+            ui.add_button("Close", lambda: ui.close_dialog())
+            ui.close_row()
+
+        self._render(build)
+
+    def run(self) -> None:
+        self.show_setup()
+        self.dialog_open = True
+        self.ui.run_dialog(title="Fetch Repos Bot", width=720, height=860, timeout=24 * 3600,
+                           theme="SYSTEM")
+        self.cancel()  # closing the window stops a running pipeline
+
+
+def run_headless() -> None:
+    env = dict(os.environ)
+    env.setdefault("FRB_STATE_DIR", str(STATE_DIR))
+    if not (env.get("FRB_ORG") or env.get("ORG_NAME") or env.get("FRB_INPUT_FILE")):
+        raise SystemExit("Headless mode needs FRB_ORG (or ORG_NAME / FRB_INPUT_FILE).")
+    print("[assistant] headless: running scripts/run_pipeline.sh")
+    rc = subprocess.call(["bash", str(PIPELINE)], cwd=ROOT, env=env)
+    if rc:
+        raise SystemExit(rc)
 
 
 @task
 def assistant_org():
-    """Interactive pipeline launcher using RPA.Assistant.
-
-    Presents a single dialog that collects configuration, runs the pipeline,
-    and streams progress updates without closing the window.
-    """
-    if Assistant is None:
-        print(
-            "Assistant library not available (rpaframework-assistant missing). Aborting."
-        )
+    """Guided launcher and live monitor for a Fetch Repos Bot run."""
+    if _headless():
+        run_headless()
         return
-
-    assistant = Assistant()
-    stage_order = ["Producer", "Consumer", "Reporter", "Dashboard"]
-    stage_dependencies = {
-        "Producer": [],
-        "Consumer": ["Producer"],
-        "Reporter": ["Consumer"],
-        "Dashboard": ["Reporter"],
-    }
-    last_form_data = {"org": "", "max_workers": "1"}
-
-    def render_progress(
-        completed: int,
-        stage_status: Dict[str, object],
-        stage_messages: Dict[str, str],
-        org_name: str,
-        max_workers_display: str,
-        running_stage: Optional[str] = None,
-        final: bool = False,
-    ) -> None:
-        assistant.clear_dialog()
-        assistant.add_heading("Producer-Consumer-Pipeline", size="large")
-        assistant.add_text(f"Organization: {org_name}")
-        assistant.add_text(f"Max Workers: {max_workers_display}")
-
-        progress_value = 0.0
-        if stage_order:
-            progress_value = min(max(completed / len(stage_order), 0.0), 1.0)
-
-        assistant.add_loading_bar(
-            "progress",
-            value=progress_value,
-            width=420,
-            bar_height=18,
-            tooltip=f"{int(progress_value * 100)}% complete",
-        )
-
-        if running_stage:
-            assistant.add_text(f"⏳ Running {running_stage}…", size="medium")
-
-        assistant.add_text("")
-        for stage in stage_order:
-            status = stage_status.get(stage)
-            message = stage_messages.get(stage, "")
-
-            if status is None:
-                assistant.add_text(f"⏳ {stage}: Pending")
-            elif status == "skipped":
-                assistant.add_text(f"⏭️ {stage}: {message or 'Skipped'}")
-            elif status is True:
-                assistant.add_text(f"✅ {stage}: {message or 'Success'}")
-            else:
-                assistant.add_text(f"❌ {stage}: {message or 'Failed'}")
-
-        if final:
-            assistant.add_text("")
-            assistant.add_button("Run Again", lambda: reset_form())
-            # Use a plain close button to avoid triggering validation on now-missing form fields
-            assistant.add_button("Close", lambda: assistant.close_dialog())
-
-        assistant.refresh_dialog()
-
-    def run_rcc_task(command: List[str]) -> Tuple[bool, str]:
-        """Run an rcc task with a configurable timeout.
-
-        Environment variables to tune behavior:
-        - ASSISTANT_STAGE_TIMEOUT: seconds (float/int) per stage. Default 900 (15m).
-        - ASSISTANT_PRODUCER_TIMEOUT / ASSISTANT_CONSUMER_TIMEOUT / ASSISTANT_REPORTER_TIMEOUT / ASSISTANT_DASHBOARD_TIMEOUT
-          override per-stage when set (seconds).
-        - ASSISTANT_KILL_GRACE_PERIOD: seconds to wait after sending SIGTERM before SIGKILL. Default 10.
-        """
-        # Decide timeout based on command (-t <TaskName> expected)
-        stage_name = None
-        if "-t" in command:
-            try:
-                stage_name = command[command.index("-t") + 1]
-            except Exception:  # pragma: no cover - defensive
-                stage_name = None
-
-        base_timeout = float(os.getenv("ASSISTANT_STAGE_TIMEOUT", "900"))  # 15 minutes default
-        per_stage_env = None
-        if stage_name:
-            per_stage_env = os.getenv(f"ASSISTANT_{stage_name.upper()}_TIMEOUT")
-        if per_stage_env:
-            try:
-                timeout_seconds = float(per_stage_env)
-            except ValueError:
-                timeout_seconds = base_timeout
-        else:
-            timeout_seconds = base_timeout
-
-        grace_period = float(os.getenv("ASSISTANT_KILL_GRACE_PERIOD", "10"))
-
-        print(f"[assistant] Running: {' '.join(command)} (timeout={timeout_seconds}s stage={stage_name})")
-        start_time = time.time()
-        try:
-            # Use Popen for streaming output; inherit stdout/stderr.
-            proc = subprocess.Popen(command, stdout=None, stderr=None, text=True)
-            while True:
-                ret = proc.poll()
-                if ret is not None:
-                    success = ret == 0
-                    elapsed = time.time() - start_time
-                    return success, ("Success" if success else f"Exit code {ret} after {elapsed:.1f}s")
-                elapsed = time.time() - start_time
-                if elapsed > timeout_seconds:
-                    print(f"[assistant] Stage {stage_name or command} exceeded timeout ({timeout_seconds}s). Sending SIGTERM...")
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    # Wait grace period
-                    try:
-                        proc.wait(timeout=grace_period)
-                    except subprocess.TimeoutExpired:
-                        print(f"[assistant] Process did not exit in grace period ({grace_period}s). Sending SIGKILL...")
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                    final_ret = proc.poll()
-                    return False, f"Timeout after {elapsed:.1f}s (limit {timeout_seconds}s)"
-                time.sleep(0.5)
-        except FileNotFoundError:
-            return (
-                False,
-                "rcc command not found. Install RCC CLI and ensure it is on PATH.",
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            return False, str(exc)
-
-    def run_pipeline(form_result) -> None:
-        nonlocal last_form_data
-
-        org_name = getattr(form_result, "org", "").strip()
-        max_workers_raw = getattr(form_result, "max_workers", "").strip() or "1"
-        last_form_data = {"org": org_name, "max_workers": max_workers_raw}
-
-        if not org_name:
-            reset_form("Organization name is required.")
-            return
-
-        try:
-            max_workers_int = max(1, int(max_workers_raw))
-        except ValueError:
-            reset_form("Max Workers must be a positive integer.")
-            return
-
-        max_workers_display = str(max_workers_int)
-        print(
-            f"Starting pipeline for organization: {org_name} (max workers: {max_workers_display})"
-        )
-
-        # Prepare environment and input artifacts
-        os.environ["ORG_NAME"] = org_name
-        os.environ["SHARD_ID"] = "0"
-        os.environ["MAX_WORKERS"] = max_workers_display
-
-        work_items_dir = Path("devdata/work-items-in/input-for-producer")
-        work_items_dir.mkdir(parents=True, exist_ok=True)
-        work_items_path = work_items_dir / "work-items.json"
-        with open(work_items_path, "w") as handle:
-            json.dump([{"payload": {"org": org_name}}], handle, indent=4)
-
-        producer_env = {
-            "RC_WORKITEM_ADAPTER": "FileAdapter",
-            "RC_WORKITEM_INPUT_PATH": str(work_items_path),
-            "RC_WORKITEM_OUTPUT_PATH": "output/producer-to-consumer/work-items.json",
-        }
-        consumer_env = {
-            "RC_WORKITEM_ADAPTER": "FileAdapter",
-            "RC_WORKITEM_INPUT_PATH": "output/producer-to-consumer/work-items.json",
-            "RC_WORKITEM_OUTPUT_PATH": "output/consumer-to-reporter/work-items.json",
-        }
-        reporter_env = {
-            "RC_WORKITEM_ADAPTER": "FileAdapter",
-            "RC_WORKITEM_INPUT_PATH": "output/consumer-to-reporter/work-items.json",
-            "RC_WORKITEM_OUTPUT_PATH": "output/reporter-final/work-items.json",
-        }
-
-        stage_status: Dict[str, object] = {stage: None for stage in stage_order}
-        stage_messages: Dict[str, str] = {}
-
-        Path("devdata").mkdir(exist_ok=True)
-        Path("output/reporter-final").mkdir(parents=True, exist_ok=True)
-
-        def write_env(path: Path, data: dict) -> None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w") as env_handle:
-                json.dump(data, env_handle, indent=4)
-
-        render_progress(0, stage_status, stage_messages, org_name, max_workers_display)
-
-        # Keep merged consumer items for summary display (list of dict payloads)
-        consumer_merged_payloads: List[dict] = []
-
-        for index, stage in enumerate(stage_order):
-            dependencies = stage_dependencies.get(stage, [])
-            if any(stage_status.get(dep) is not True for dep in dependencies):
-                missing = ", ".join(
-                    dep for dep in dependencies if stage_status.get(dep) is not True
-                )
-                stage_status[stage] = "skipped"
-                stage_messages[stage] = f"Skipped because {missing} did not succeed."
-                render_progress(
-                    index + 1,
-                    stage_status,
-                    stage_messages,
-                    org_name,
-                    max_workers_display,
-                )
-                continue
-
-            render_progress(
-                index,
-                stage_status,
-                stage_messages,
-                org_name,
-                max_workers_display,
-                running_stage=stage,
-            )
-            print(f"Running {stage} ({index + 1}/{len(stage_order)})…")
-
-            if stage == "Producer":
-                env_path = Path("devdata/env-for-producer.json")
-                write_env(env_path, producer_env)
-                success, message = run_rcc_task(
-                    ["rcc", "run", "-t", "Producer", "-e", str(env_path)]
-                )
-            elif stage == "Consumer":
-                # 1. Generate shards based on MAX_WORKERS
-                try:
-                    shard_gen_cmd = [
-                        sys.executable,
-                        "scripts/generate_shards_and_matrix.py",
-                        max_workers_display,
-                    ]
-                    print(
-                        f"[assistant] Generating shards with command: {' '.join(shard_gen_cmd)}"
-                    )
-                    shard_proc = subprocess.run(
-                        shard_gen_cmd, capture_output=True, text=True
-                    )
-                    if shard_proc.returncode != 0:
-                        print(shard_proc.stdout)
-                        print(shard_proc.stderr)
-                        raise RuntimeError(
-                            f"Shard generation failed (exit {shard_proc.returncode})"
-                        )
-                    else:
-                        print(shard_proc.stdout)
-                except Exception as exc:
-                    stage_status[stage] = False
-                    stage_messages[stage] = f"Shard generation error: {exc}"
-                    render_progress(
-                        index + 1,
-                        stage_status,
-                        stage_messages,
-                        org_name,
-                        max_workers_display,
-                    )
-                    continue
-
-                # 2. Discover shards
-                shards_dir = Path("output/shards")
-                shard_files = sorted(shards_dir.glob("work-items-shard-*.json"))
-                if not shard_files:
-                    print("[assistant] No shard files found; nothing to consume.")
-                    success = True
-                    message = "No shards"
-                else:
-                    all_outputs: List[str] = []
-                    shard_success = True
-                    for shard_idx, shard_file in enumerate(shard_files):
-                        shard_env = consumer_env.copy()
-                        shard_env["RC_WORKITEM_INPUT_PATH"] = str(shard_file)
-                        shard_env["RC_WORKITEM_OUTPUT_PATH"] = (
-                            f"output/consumer-to-reporter/work-items-shard-{shard_idx}.json"
-                        )
-                        os.environ["SHARD_ID"] = str(shard_idx)
-                        env_path = Path(
-                            f"devdata/env-for-consumer-shard-{shard_idx}.json"
-                        )
-                        write_env(env_path, shard_env)
-                        print(
-                            f"[assistant] Running Consumer shard {shard_idx} with {shard_file.name}"
-                        )
-                        shard_ok, shard_msg = run_rcc_task(
-                            ["rcc", "run", "-t", "Consumer", "-e", str(env_path)]
-                        )
-                        print(
-                            f"[assistant] Consumer shard {shard_idx} result: {shard_ok} {shard_msg}"
-                        )
-                        shard_success = shard_success and shard_ok
-                        all_outputs.append(
-                            f"output/consumer-to-reporter/work-items-shard-{shard_idx}.json"
-                        )
-                        # Early abort if one shard fails? Keep going to gather more results.
-
-                    # 3. Merge shard outputs into consolidated file for Reporter stage
-                    consolidated_path = Path(
-                        "output/consumer-to-reporter/work-items.json"
-                    )
-                    merged_items: List[dict] = []
-                    for output_fp in all_outputs:
-                        p = Path(output_fp)
-                        if p.exists():
-                            try:
-                                with open(p, "r") as f:
-                                    data = json.load(f)
-                                    if isinstance(data, list):
-                                        # Items could be list of objects with 'payload' or raw dicts
-                                        for entry in data:
-                                            if isinstance(entry, dict):
-                                                payload = entry.get("payload") if "payload" in entry else entry
-                                                if isinstance(payload, dict):
-                                                    merged_items.append(payload)
-                                    else:
-                                        print(
-                                            f"[assistant] Skipping non-list output file {p}"
-                                        )
-                            except Exception as merge_exc:
-                                print(
-                                    f"[assistant] Error reading shard output {p}: {merge_exc}"
-                                )
-                        else:
-                            print(
-                                f"[assistant] Expected shard output file missing: {output_fp}"
-                            )
-                    try:
-                        consolidated_path.parent.mkdir(parents=True, exist_ok=True)
-                        with open(consolidated_path, "w") as f:
-                            json.dump(merged_items, f, indent=2)
-                        print(
-                            f"[assistant] Merged {len(merged_items)} items into {consolidated_path}"
-                        )
-                        consumer_merged_payloads = merged_items[:]  # copy for later summary
-                    except Exception as write_exc:
-                        shard_success = False
-                        print(
-                            f"[assistant] Failed writing consolidated consumer output: {write_exc}"
-                        )
-
-                    success = shard_success
-                    message = (
-                        f"Shards: {len(shard_files)} merged items: {len(merged_items)}"
-                    )
-            elif stage == "Reporter":
-                env_path = Path("devdata/env-for-reporter.json")
-                write_env(env_path, reporter_env)
-                success, message = run_rcc_task(
-                    ["rcc", "run", "-t", "Reporter", "-e", str(env_path)]
-                )
-            else:  # Dashboard
-                success, message = run_rcc_task(
-                    ["rcc", "run", "-t", "GenerateConsolidatedDashboard"]
-                )
-
-            stage_status[stage] = success
-            stage_messages[stage] = message
-
-            render_progress(
-                index + 1, stage_status, stage_messages, org_name, max_workers_display
-            )
-
-    # After running all stages, attempt to build an enriched report view
-        def build_detailed_report() -> None:
-            nonlocal consumer_merged_payloads
-            """Augment final dialog with detailed reporter/consumer outputs.
-
-            Priority of data sources:
-              1. Consumer merged payloads captured in-memory.
-              2. Reporter final report JSON (final_report_*.json).
-              3. Fallback: read consolidated consumer-to-reporter work-items.json.
-            """
-            repos_payloads: List[dict] = []
-            if consumer_merged_payloads:
-                repos_payloads = consumer_merged_payloads
-            else:
-                # Try reporter summary file
-                reporter_dir = Path("output")
-                final_reports = sorted(
-                    reporter_dir.glob("final_report_*.json"), reverse=True
-                )
-                if final_reports:
-                    try:
-                        with open(final_reports[0], "r") as f:
-                            data = json.load(f)
-                            summary = data.get("summary", {})
-                            repo_entries = summary.get("repositories", [])
-                            for entry in repo_entries:
-                                if isinstance(entry, dict):
-                                    repos_payloads.append(entry)
-                    except Exception as exc:  # pragma: no cover - defensive
-                        print(
-                            f"[assistant] Could not parse reporter final report: {exc}"
-                        )
-                # If still empty, read consolidated consumer output raw
-                if not repos_payloads:
-                    cons_file = Path(
-                        "output/consumer-to-reporter/work-items.json"
-                    )
-                    if cons_file.exists():
-                        try:
-                            with open(cons_file, "r") as f:
-                                data = json.load(f)
-                                if isinstance(data, list):
-                                    for entry in data:
-                                        if isinstance(entry, dict):
-                                            payload = (
-                                                entry.get("payload")
-                                                if "payload" in entry
-                                                else entry
-                                            )
-                                            if isinstance(payload, dict):
-                                                repos_payloads.append(payload)
-                        except Exception as exc:
-                            print(
-                                f"[assistant] Failed reading consumer consolidated file: {exc}"
-                            )
-
-            if not repos_payloads:
-                assistant.add_heading("Run Summary", size="medium")
-                assistant.add_text("No repository payloads available to summarize.")
-                return
-
-            # Compute metrics
-            total = len(repos_payloads)
-            successes = sum(1 for r in repos_payloads if r.get("status") == "success")
-            failures = sum(1 for r in repos_payloads if r.get("status") == "failed")
-            released = sum(1 for r in repos_payloads if r.get("status") == "released")
-            already = sum(
-                1 for r in repos_payloads if r.get("status") == "already_exists"
-            )
-            other = total - successes - failures - released - already
-            success_rate = (successes / total * 100) if total else 0.0
-
-            assistant.add_heading("Run Summary", size="medium")
-            assistant.add_text(
-                "  |  ".join(
-                    [
-                        f"Total: {total}",
-                        f"Success: {successes}",
-                        f"Failed: {failures}",
-                        f"Released: {released}",
-                        f"Already: {already}",
-                        f"Other: {other}",
-                        f"Success Rate: {success_rate:.1f}%",
-                    ]
-                )
-            )
-
-            # Visual distribution bar
-            if total:
-                def blocks(count: int) -> int:
-                    return int(round((count / total) * 40))  # 40 char bar
-
-                bar = (
-                    "▇" * blocks(successes)
-                    + "▅" * blocks(failures)
-                    + "▂" * blocks(released)
-                    + "■" * blocks(already)
-                    + "·" * max(
-                        0,
-                        40
-                        - blocks(successes)
-                        - blocks(failures)
-                        - blocks(released)
-                        - blocks(already),
-                    )
-                )
-                legend = "▇ success  ▅ failed  ▂ released  ■ existing  · other"
-                assistant.add_text(f"Distribution: {bar}", size="small")
-                assistant.add_text(legend, size="small")
-
-            # Prepare table rows (limit)
-            limit = int(os.getenv("ASSISTANT_REPORT_ROWS", "50"))
-            display_rows = []
-            for r in repos_payloads[:limit]:
-                display_rows.append(
-                    [
-                        r.get("org", org_name),
-                        r.get("name") or r.get("Name"),
-                        r.get("status"),
-                        (r.get("url") or r.get("URL") or "")[:70],
-                        (r.get("error") or "")[:50],
-                    ]
-                )
-
-            if display_rows:
-                headers = ["Org", "Repo", "Status", "URL", "Error"]
-                try:
-                    assistant.add_table(headers, display_rows, id="repos_table")
-                except Exception:
-                    assistant.add_text("Repository details:")
-                    for row in display_rows:
-                        assistant.add_text(" | ".join(str(c) for c in row), size="small")
-
-            if len(repos_payloads) > limit:
-                assistant.add_text(
-                    f"(Showing first {limit} of {len(repos_payloads)} repositories)",
-                    size="small",
-                )
-
-        render_progress(
-            len(stage_order),
-            stage_status,
-            stage_messages,
-            org_name,
-            max_workers_display,
-            final=True,
-        )
-        try:
-            # Append additional details beneath the existing final view
-            build_detailed_report()
-            assistant.refresh_dialog()
-        except Exception as exc:  # pragma: no cover - defensive
-            print(f"[assistant] Failed building detailed report UI: {exc}")
-
-        if stage_status.get("Dashboard") is True:
-            print("Dashboard generated at output/consolidated_dashboard_jinja2.html")
-        if stage_status.get("Reporter") is True:
-            print("Reporter outputs stored under output/ directory.")
-
-        print("Pipeline execution finished. You can close the assistant or run again.")
-
-    def reset_form(
-        error_message: Optional[str] = None, *, refresh: bool = True
-    ) -> None:
-        assistant.clear_dialog()
-        assistant.add_heading("Fetch Repos Bot Pipeline", size="large")
-        assistant.add_text(
-            "Configure and run the complete repository fetching pipeline."
-        )
-
-        if error_message:
-            assistant.add_text(f"⚠️ {error_message}", size="small")
-
-        assistant.add_text_input(
-            "org",
-            label="GitHub Organization",
-            placeholder="e.g. robocorp, microsoft, etc.",
-            required=True,
-            default=last_form_data.get("org", ""),
-        )
-        assistant.add_text_input(
-            "max_workers",
-            label="Max Workers (for sharding)",
-            placeholder="4",
-            default=last_form_data.get("max_workers", "1"),
-        )
-
-        assistant.add_next_ui_button("Run Pipeline", run_pipeline)
-        assistant.add_submit_buttons(buttons="Close", default="Close")
-
-        if refresh:
-            assistant.refresh_dialog()
-
-    reset_form(refresh=False)
-    assistant.run_dialog(title="Fetch Repos Bot Assistant", width=640, height=520)
+    FetchReposAssistant().run()
