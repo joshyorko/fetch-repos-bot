@@ -106,9 +106,17 @@ source item are **attempts**: the latest is final and earlier ones are counted a
 and make the run incomplete. Attempts that left an item log but no result (e.g.
 SIGKILL mid-clone) are kept as `abandoned` evidence.
 
-Messages, item logs and Robocorp logs go through `actions-robot-utils`
-redaction. The token is registered with `robocorp.log.hide_from_output`, clone
-URLs are logged without credentials, and git prompts are disabled.
+**Credentials.** Clones of `https://github.com/...` authenticate through an
+ephemeral `GIT_CONFIG_*` header (`fetchbot/secrets.py`). The token is never in
+the clone URL, argv, or the cloned `.git/config`, which is archived; other hosts
+and schemes never get it. The consumer refuses to archive a clone whose config
+contains the token, and the acceptance suite scans every decompressed archive.
+Messages and item logs go through `actions-robot-utils` redaction, and every task
+(the Assistant included) registers the token with `robocorp.log.hide_from_output`.
+
+**Names.** Org and repository names must be GitHub-style (`[A-Za-z0-9._-]`).
+Anything else is rejected as `INVALID_ORG_NAME` / `INVALID_NAME`, because names
+become archive and capsule path components.
 
 ## Adapter boundaries
 
@@ -128,7 +136,10 @@ that disagrees with the ladder is an error, so roles cannot drift into
 `RecoverOrphanedItems` (or the Assistant's *Recover + resume*) returns
 reservations older than `FRB_ORPHAN_MINUTES` (default 30) to `PENDING` in **this
 run's** DB, then you resume by re-running the pipeline with the same
-`FRB_RUN_ID`. Seed and Producer are idempotent, so only pending work is consumed.
+`FRB_RUN_ID`. Seed and a *finished* Producer are idempotent, so only pending
+work is consumed. An *interrupted* production is never resumed: some seeds may
+already be released with items published, so the Producer refuses, the run stays
+`incomplete`, and you start a new `FRB_RUN_ID`.
 
 ```bash
 FRB_RUN_ID=demo-1 FRB_CONFIRM_WORKERS_STOPPED=1 FRB_ORPHAN_MINUTES=0 rcc run --dev -t RecoverOrphanedItems --silent
@@ -142,6 +153,9 @@ FRB_RUN_ID=demo-1 scripts/run_pipeline.sh
 * Failed items are not retried automatically. `APPLICATION` failures are marked
   `retryable` in the report for an operator or a future fenced recovery queue.
 * Recoveries are recorded in `recoveries.jsonl` and shown in the report and dashboard.
+* The per-run DB (`RC_WORKITEM_DB_PATH`) and attachment root are enforced from
+  `FRB_STATE_DIR` + `FRB_RUN_ID`; a conflicting inherited value is an error. The
+  SDK's SQLite recovery is not queue-scoped, so this is what keeps recovery to one run.
 
 ## Acceptance suite
 
@@ -156,6 +170,7 @@ Reporter's own verdict (`tests/acceptance_checks.py`):
 | `empty` | zero work: consumers skipped, still reconciled as complete |
 | `interrupted` | one worker SIGKILLed mid-clone, another crashes after publishing a result: reported `incomplete` with still-reserved claims; after recovery + resume, `success` with one superseded and one abandoned attempt, no lost or duplicate results |
 | `malformed` | an item without identity fails with no output and is still accounted (`unexpected`), so the run stays incomplete |
+| `assistant` | the Assistant run headless through RCC: pipeline succeeds and neither its Robocorp log nor any archive contains the token |
 
 Fault hooks (`fetchbot/faults.py`) only work with `FRB_ALLOW_FAULT_INJECTION=1`,
 which only the acceptance script sets.
@@ -195,7 +210,10 @@ fast with an explanation until the pins line up.
 2. **Running:** stage stepper, queue progress bar and tiles, what every worker is cloning right now, cancel.
 3. **Results:** verdict, accounting tiles, items needing attention, open dashboard or archive, *Recover + resume* for incomplete runs.
 
-On Linux sessions without `DISPLAY`, flet serves the UI in the browser;
+The flet desktop client on Linux needs the system library `libmpv.so.2`. When it
+is missing (or there is no `DISPLAY`/`WAYLAND_DISPLAY`), the Assistant opens the same
+UI in your browser at `http://127.0.0.1:8550` instead of failing. Force either mode
+with `FRB_ASSISTANT_VIEW=web|desktop`. In browser mode
 `flet-web` and a compatible FastAPI are pinned so nothing installs at runtime.
 `ASSISTANT_HEADLESS=1` (or `CI=true`) runs the pipeline without a window.
 

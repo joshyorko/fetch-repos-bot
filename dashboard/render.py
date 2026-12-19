@@ -121,6 +121,11 @@ def build_view(report: dict) -> dict:
         launches.setdefault(launch["label"], []).append(launch)
     workers = [{**w, "busy": _duration(w["busy_ms"]), "launches": launches.get(w["worker_id"], [])}
                for w in report.get("workers", [])]
+    known = {w["worker_id"] for w in workers}
+    for label, ls in launches.items():  # workers that died before recording any attempt
+        if label.startswith("worker") and label not in known:
+            workers.append({"worker_id": label, "attempts": 0, "succeeded": 0, "failed": 0,
+                            "abandoned": 0, "busy_ms": 0, "busy": "—", "spans": [], "launches": ls})
     role_launches = {k: v for k, v in launches.items() if not k.startswith("worker") and
                      k not in {w["worker_id"] for w in workers}}
     m = report.get("manifest") or {}

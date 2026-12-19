@@ -67,6 +67,19 @@ def common(run: Path, report: dict, token: str | None) -> None:
             repos = [n for n in z.namelist() if n.startswith("repos/")]
         check(len(repos) == report["counts"]["succeeded"], f"final archive holds {len(repos)} repos")
     if token:
+        def zip_hits(blob: bytes, where: str) -> list[str]:
+            import io
+            found = []
+            with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                for name in z.namelist():
+                    data = z.read(name)
+                    if token.encode() in data or b"x-access-token:" in data:
+                        found.append(f"{where}!{name}")
+                    if name.endswith(".zip"):
+                        found += zip_hits(data, f"{where}!{name}")
+            return found
+        archived = [h for z in run.rglob("*.zip") for h in zip_hits(z.read_bytes(), str(z))]
+        check(not archived, f"no credentials inside decompressed archives ({archived[:3]})")
         hits = [p for p in run.rglob("*") if p.is_file() and token.encode() in p.read_bytes()]
         out = Path(__file__).resolve().parent.parent / "output"
         hits += [p for p in out.rglob("*") if p.is_file() and token.encode() in p.read_bytes()] if out.exists() else []
@@ -119,6 +132,8 @@ def main() -> None:
         check(c["abandoned_attempts"] >= 1, f"{c['abandoned_attempts']} SIGKILLed attempt kept as abandoned evidence")
         check(len(report["recoveries"]) == 1 and len(report["recoveries"][0]["recovered"]) >= 2,
               "orphan recovery recorded")
+    elif scenario == "assistant":
+        check(report["verdict"] == "success" and c["succeeded"] == 2, "headless Assistant ran the pipeline")
     elif scenario == "malformed":
         check(not report["complete"], "injected malformed item makes the run incomplete")
         bad = [i for i in report["identities"] if i["status"] == "unexpected"]

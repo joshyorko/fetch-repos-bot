@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline acceptance for shared-queue workers (real RCC processes, local fixtures).
 #
-#   scripts/acceptance.sh [scenario ...]     scenarios: mixed empty interrupted malformed (default: all)
+#   scripts/acceptance.sh [scenario ...]     scenarios: mixed empty interrupted malformed assistant (default: all)
 #
 # Uses an isolated FRB_STATE_DIR and a fake GITHUB_TOKEN (checked for leaks).
 # Fault hooks (fetchbot/faults.py) are enabled only inside this script.
@@ -14,7 +14,8 @@ export FRB_STATE_DIR="$WORK/state"
 export GITHUB_TOKEN="ghp_ACCEPTANCEfakeToken0000000000000000"
 export GIT_TERMINAL_PROMPT=0
 FIX="$(scripts/make_fixtures.sh "$WORK/fixtures" 9)"
-SCENARIOS=("$@"); (( ${#SCENARIOS[@]} )) || SCENARIOS=(mixed empty interrupted malformed)
+rm -f output/*.robolog output/log.html  # token scans must only see this suite's logs
+SCENARIOS=("$@"); (( ${#SCENARIOS[@]} )) || SCENARIOS=(mixed empty interrupted malformed assistant)
 CHECK=(python3 -I tests/acceptance_checks.py)
 failures=0
 run_dir() { echo "$FRB_STATE_DIR/runs/$FRB_RUN_ID"; }
@@ -90,6 +91,23 @@ PY
   FRB_WORKER_ID=worker-1 LOGNAME_=worker-1 rcc_task -t Consumer || true  # the bad item fails, loop continues
   LOGNAME_=reporter rcc_task -t Reporter && { echo "reporter should flag the unexpected item"; return 1; }
   "${CHECK[@]}" malformed "$(run_dir)"
+}
+
+scenario_assistant() {
+  # Headless Assistant through RCC: its own Robocorp log must not capture the token.
+  export FRB_RUN_ID="acc-assistant-$$" FRB_MAX_WORKERS=2
+  python3 -I - "$FIX" <<'PY'
+import json, sys
+src = json.load(open(f"{sys.argv[1]}/seed-good.json"))
+src["repos"] = src["repos"][:2]
+json.dump(src, open(f"{sys.argv[1]}/seed-two.json", "w"))
+PY
+  export FRB_INPUT_FILE="$FIX/seed-two.json"
+  rm -f output/*.robolog output/log.html
+  ASSISTANT_HEADLESS=1 "$RCC" run -r robot.yaml -t AssistantOrg --silent > "$WORK/assistant.log" 2>&1 \
+    || { tail -20 "$WORK/assistant.log"; return 1; }
+  ls output/*.robolog >/dev/null 2>&1 || { echo "assistant wrote no robolog to scan"; return 1; }
+  "${CHECK[@]}" assistant "$(run_dir)" "$GITHUB_TOKEN"
 }
 
 for s in "${SCENARIOS[@]}"; do
