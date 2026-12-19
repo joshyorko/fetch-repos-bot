@@ -70,7 +70,7 @@ def _now() -> str:
 
 
 def _github_token() -> str | None:
-    return os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    return secrets.github_token()
 
 
 def _logger() -> RobotLog:

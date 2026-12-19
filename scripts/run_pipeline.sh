@@ -24,6 +24,14 @@ export FRB_RUN_ID="${FRB_RUN_ID:-run-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM}"
 export FRB_STATE_DIR="${FRB_STATE_DIR:-$ROOT/.fetch-repos}"
 MAX_WORKERS="${FRB_MAX_WORKERS:-4}"
 RUN_DIR="$FRB_STATE_DIR/runs/$FRB_RUN_ID"
+# Private repositories need a token. Without GITHUB_TOKEN/GH_TOKEN, reuse the GitHub
+# CLI login once for every worker (FRB_USE_GH_AUTH=0 disables this).
+if [[ -z "${GITHUB_TOKEN:-}${GH_TOKEN:-}" && "${FRB_USE_GH_AUTH:-1}" != "0" ]] && command -v gh >/dev/null 2>&1; then
+  if gh_token="$(gh auth token 2>/dev/null)" && [[ -n "$gh_token" ]]; then
+    export GITHUB_TOKEN="$gh_token"
+  fi
+  unset gh_token
+fi
 mkdir -p "$RUN_DIR/logs/console"
 
 stage() {  # machine-readable progress for the Assistant / CI summary

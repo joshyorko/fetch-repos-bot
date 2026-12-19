@@ -52,6 +52,13 @@ Other entry points:
 | `rcc run --dev -t UnitTests --silent` | Reconciliation, artifact and dashboard unit tests |
 | `scripts/acceptance.sh` | Offline end-to-end acceptance with real RCC workers (below) |
 
+**Private repositories.** With a token, the producer lists everything the token
+can see. For *your own* account (the token's login) it uses `/user/repos`, so
+private repos you own are included; `/users/<name>/repos` is public-only by
+GitHub's design. For organizations it uses `type=all`. The token comes from
+`GITHUB_TOKEN`/`GH_TOKEN`, or else from your GitHub CLI login (`gh auth token`,
+needs the `repo` scope); set `FRB_USE_GH_AUTH=0` to disable that fallback.
+
 `FRB_INPUT_FILE=<payload.json>` replaces `FRB_ORG` with an explicit list:
 `{"org": "x", "repos": [{"Name": "...", "URL": "..."}]}`. The acceptance
 fixtures use it to run without GitHub.
