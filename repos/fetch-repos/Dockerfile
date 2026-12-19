@@ -4,7 +4,11 @@ FROM ghcr.io/actions/actions-runner:latest
 USER root
 
 # Install rcc (Robocorp Command Center)
-RUN curl -o rcc https://github.com/joshyorko/rcc/releases/download/v18.13.1/rcc-linux64 \
+# v18.20.1+ is required for the schema-v1 provider shorthand in conda.yaml
+ARG RCC_VERSION=v18.20.2
+ARG RCC_SHA256=93d9d5db8a389b3bf98038c532d2445bffe3c283cd7b3ef6b9483574d964c72d
+RUN curl -fsSL -o rcc https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64 \
+ && echo "${RCC_SHA256}  rcc" | sha256sum -c - \
  && chmod a+x rcc \
  && mv rcc /usr/local/bin/
 

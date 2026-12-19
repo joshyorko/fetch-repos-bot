@@ -1,472 +1,338 @@
-from pathlib import Path
-from robocorp import log, workitems
-from robocorp.tasks import get_output_dir, task
-import shutil
+"""Fetch Repos Bot: producer -> consumer -> reporter on actions-work-items.
+
+Queue ladder (adapter selected by ``RC_WORKITEM_ADAPTER``):
+
+    seed {org} -> Producer -> one item per repo -> Consumer (sharded clone + zip)
+               -> one result item per repo -> Reporter -> final_report_*.json
+
+Every input is released through the SDK context manager (``with item:``):
+a clean exit marks it DONE, ``BusinessException`` marks it FAILED/BUSINESS
+(do not retry) and ``ApplicationException`` marks it FAILED/APPLICATION
+(retryable). Failures are recorded and the loop moves on to the next item.
+"""
+
+import json
+import math
 import os
+import shutil
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+import requests
+from actions import workitems
+from actions.robot_utils import ProgressTracker, Redactor, RobotLog
+from actions.robot_utils.work_items import require_payload, translate_errors
+from actions.work_items import (
+    ApplicationException,
+    BusinessException,
+    EmptyQueue,
+    WorkItemException,
+)
 from git import Repo
 from git.exc import GitCommandError
-import json
-import time
-
-TimeoutException = Exception  # type: ignore
+from robocorp.tasks import get_output_dir, task
 
 # Import utility functions and fixtures from tools module
-from scripts.tools import task_context, get_org_name, repos
+from scripts.tools import get_org_name, repos, task_context
+
+NETWORK_ERROR_MARKERS = (
+    "could not resolve host",
+    "network",
+    "timed out",
+    "connection reset",
+    "connection refused",
+)
+
+
+def _github_token() -> str | None:
+    return os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+
+
+def _logger() -> RobotLog:
+    """Logger that scrubs the GitHub token (and default secret/PII keys)."""
+    token = _github_token()
+    return RobotLog(Redactor(literals=[token] if token else []))
+
+
+def _json_safe(value):
+    """pandas emits NaN for missing cells; work item payloads must be valid JSON."""
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if hasattr(value, "item"):  # numpy scalar -> python scalar
+        return value.item()
+    return value
+
+
+def _authenticated_url(url: str) -> str:
+    """Inject the token into HTTPS clone URLs so private repositories clone."""
+    token = _github_token()
+    if token and url.startswith("https://"):
+        scheme, rest = url.split("//", 1)
+        return f"{scheme}//{token}@{rest}"
+    return url
+
+
+def _inputs(logger: RobotLog) -> Iterator:
+    """Iterate input work items; an empty queue is a no-op instead of a task failure."""
+    try:
+        yield from workitems.inputs
+    except EmptyQueue as exc:
+        logger.info("No input work items: %s", exc)
+
+
+@contextmanager
+def _guard(logger: RobotLog, code: str, message: str) -> Iterator[None]:
+    """Turn unexpected errors into a retryable APPLICATION failure, logging the cause.
+
+    SDK exceptions (Business/Application) pass through untouched so their codes survive.
+    """
+    with translate_errors(Exception, code=code, message=message):
+        try:
+            yield
+        except WorkItemException:
+            raise
+        except Exception as exc:
+            logger.error("%s: %s: %s", message, type(exc).__name__, exc)
+            raise
 
 
 @task
 def producer():
-    """Fetches repositories from GitHub org and creates work items."""
-    # Process input work items to get organization name
-    for item in workitems.inputs:
-        try:
-            payload = item.payload
-            if not isinstance(payload, dict):
-                item.fail(
-                    "APPLICATION",
-                    code="INVALID_PAYLOAD",
-                    message="Payload must be a dictionary",
-                )
-                continue
+    """Fetch the repositories of a GitHub org and create one work item per repo."""
+    logger = _logger()
 
-            org_name = payload.get("org")
-            if not org_name:
-                org_name = get_org_name()
+    for item in _inputs(logger):
+        with item:
+            with _guard(logger, "UNEXPECTED_ERROR", "Unexpected producer failure"):
+                payload = require_payload(item.payload)
+                org_name = payload.get("org") or get_org_name()
+                if not org_name:
+                    raise BusinessException(
+                        code="MISSING_ORG_NAME",
+                        message=(
+                            "Organization name is required in work item payload "
+                            "'org' field or ORG_NAME environment variable."
+                        ),
+                    )
 
-            if not org_name:
-                item.fail(
-                    "APPLICATION",
-                    code="MISSING_ORG_NAME",
-                    message="Organization name is required in work item payload 'org' field or ORG_NAME environment variable.",
-                )
-                continue
+                logger.info("Processing organization: %s", org_name)
+                with translate_errors(
+                    requests.RequestException,
+                    code="FETCH_ERROR",
+                    message=f"Failed to fetch repositories for {org_name}",
+                ):
+                    df = repos(org_name)
 
-            log.info(f"Processing organization: {org_name}")
+                if df is None or df.empty:
+                    raise BusinessException(
+                        code="NO_DATA",
+                        message=f"No repositories found for organization {org_name}",
+                    )
 
-            # Get the DataFrame from repos() function with retry logic
-            try:
-                df = repos(org_name)
-            except Exception as e:
-                error_msg = f"Failed to fetch repositories for {org_name}: {str(e)}"
-                log.exception(error_msg)
-                item.fail("BUSINESS", code="FETCH_ERROR", message=error_msg)
-                continue
-
-            if df is not None and not df.empty:
-                log.info(f"Processing {len(df)} repositories from DataFrame")
                 rows = df.to_dict(orient="records")
-                created_count = 0
-
-                for row in rows:
-                    try:
-                        repo_payload = {
-                            "org": org_name,
-                            "Name": row.get("Name"),
-                            "URL": row.get("URL"),
-                            "Description": row.get("Description"),
-                            "Created": row.get("Created"),
-                            "Last Updated": row.get("Last Updated"),
-                            "Language": row.get("Language"),
-                            "Stars": row.get("Stars"),
-                            "Is Fork": row.get("Is Fork"),
-                        }
-
-                        # Validate required fields
-                        if not repo_payload.get("URL") or not repo_payload.get("Name"):
-                            log.warn(
-                                f"Skipping repository with missing URL or Name: {repo_payload}"
-                            )
-                            continue
-
-                        # Create work item
-                        workitems.outputs.create(repo_payload)
-                        created_count += 1
-
-                    except Exception as e:
-                        log.critical(
-                            f"Error creating work item for repository {row.get('Name', 'unknown')}: {str(e)}"
+                progress = ProgressTracker(
+                    f"Producer {org_name}", len(rows), interval_percent=25, emit=logger.info
+                )
+                created = skipped = 0
+                for n, row in enumerate(rows, 1):
+                    repo_payload = {
+                        key: _json_safe(row.get(key))
+                        for key in (
+                            "Name",
+                            "URL",
+                            "Description",
+                            "Created",
+                            "Last Updated",
+                            "Language",
+                            "Stars",
+                            "Is Fork",
                         )
-                        # Continue processing other repositories
-                        continue
+                    }
+                    repo_payload["org"] = org_name
 
-                log.info(
-                    f"Created {created_count} work items out of {len(rows)} repositories"
+                    if not repo_payload["URL"] or not repo_payload["Name"]:
+                        logger.warning("Skipping repository with missing URL or Name: %s", repo_payload)
+                        skipped += 1
+                    else:
+                        workitems.outputs.create(repo_payload)
+                        created += 1
+                    progress.update(n)
+
+                logger.info(
+                    "Created %s work items out of %s repositories (%s skipped)",
+                    created,
+                    len(rows),
+                    skipped,
                 )
-
-                # Mark the input item as done only after all work items are created
-                item.done()
-            else:
-                log.warn("No data received from repos() function")
-                item.fail(
-                    "BUSINESS",
-                    code="NO_DATA",
-                    message="No repositories found for organization",
-                )
-
-        except Exception as e:
-            error_msg = f"Unexpected error in producer task: {str(e)}"
-            log.exception(error_msg)
-            item.fail("APPLICATION", code="UNEXPECTED_ERROR", message=error_msg)
 
 
 @task
 def consumer():
-    """Clones all the repositories from the input Work Items and zips them and saves them to the output directory."""
+    """Clone every repository from the input work items, then zip them per shard."""
+    logger = _logger()
+    redact = logger.redactor.text
     output = get_output_dir() or Path("output")
 
-    # Get the managed directory from the fixture via context
     repos_dir = task_context.get("repos_dir")
     if not repos_dir:
         raise RuntimeError("Consumer directory not set up by fixture.")
 
-    # Get shard ID for unique naming
     shard_id = os.getenv("SHARD_ID", "0")
-    filename = f"repos-shard-{shard_id}.zip"
-    output_path = output / filename
-
-    processed_repos = []
-    git_repos = []  # Track successfully cloned repo paths
-
-    # Define report path before use
+    output_path = output / f"repos-shard-{shard_id}.zip"
     report_path = output / f"report-shard-{shard_id}.json"
 
-    # Extract org name from first work item or environment variable
+    processed_repos: list[dict] = []
+    git_repos: list[Path] = []
     org_name = get_org_name()
 
-    for item in workitems.inputs:
-        try:
-            payload = item.payload
-            if not isinstance(payload, dict):
-                log.debug(f"Skipping item with non-dict payload: {payload}")
-                item.fail(
-                    "APPLICATION",
-                    code="INVALID_PAYLOAD",
-                    message="Payload is not a dict.",
-                )
-                continue
+    def record(result: dict) -> None:
+        """Track a result locally and hand it to the reporter as an output item."""
+        processed_repos.append(result)
+        workitems.outputs.create({**result, "org": org_name, "shard_id": shard_id})
 
-            # Extract org name if not already set
-            if org_name is None:
-                org_name = payload.get("org")
+    for item in _inputs(logger):
+        with item:
+            with _guard(logger, "UNEXPECTED_ERROR", "Unexpected consumer failure"):
+                payload = require_payload(item.payload, "URL")
+                org_name = org_name or payload.get("org")
+                url = payload["URL"]
+                repo_name = payload.get("Name") or url.split("/")[-1].removesuffix(".git")
+                repo_path = repos_dir / repo_name
+                label = f"[Shard {shard_id}] {org_name}/{repo_name}"
 
-            url = payload.get("URL")
-            repo_name = payload.get("Name")
-
-            if not url:
-                log.debug(f"Skipping item with missing URL: {payload}")
-                item.fail(
-                    "APPLICATION",
-                    code="MISSING_URL",
-                    message="URL is missing in payload.",
-                )
-                continue
-
-            if not repo_name:
-                # Fallback: extract repo name from URL
-                repo_name = url.split("/")[-1].replace(".git", "")
-
-            repo_path = repos_dir / repo_name
-            log.info(f"[Shard {shard_id}] {org_name}/{repo_name} - cloning...")
-
-            # Check if repo already exists (idempotency check)
-            if repo_path.exists():
-                log.info(
-                    f"[Shard {shard_id}] {org_name}/{repo_name} - already exists, skipping"
-                )
-                processed_repos.append(
-                    {"name": repo_name, "url": url, "status": "already_exists"}
-                )
-                workitems.outputs.create(
-                    {
-                        "name": repo_name,
-                        "url": url,
-                        "org": org_name,
-                        "status": "already_exists",
-                    }
-                )
-                item.done()
-                continue
-
-            try:
-                # If a GitHub token is provided, and the clone URL is HTTPS, inject the token
-                # into the URL so private repositories can be cloned:
-                # https://github.com/owner/repo.git -> https://<token>@github.com/owner/repo.git
-                token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
-                clone_url = url
-                if token and url.startswith("https://"):
-                    # Insert token after scheme and before the host. Do not log token.
-                    try:
-                        scheme, rest = url.split("//", 1)
-                        clone_url = f"{scheme}//{token}@{rest}"
-                    except ValueError:
-                        clone_url = url
-
-                # Clone with GitPython, with timeout and better error handling
-                repo = Repo.clone_from(
-                    clone_url, repo_path, depth=1
-                )  # Shallow clone for efficiency
-                log.info(f"[Shard {shard_id}] {org_name}/{repo_name} - ✓")
-                processed_repos.append(
-                    {
-                        "name": repo_name,
-                        "url": url,
-                        "status": "success",
-                        "commit_hash": (
-                            repo.head.commit.hexsha[:8]
-                            if repo.head.commit
-                            else "unknown"
-                        ),
-                    }
-                )
-                git_repos.append(repo_path)  # Add to cleanup list
-
-                # Create output work item for success
-                workitems.outputs.create(
-                    {
-                        "name": repo_name,
-                        "url": url,
-                        "org": org_name,
-                        "status": "success",
-                        "commit_hash": (
-                            repo.head.commit.hexsha[:8]
-                            if repo.head.commit
-                            else "unknown"
-                        ),
-                    }
-                )
-                item.done()
-
-            except GitCommandError as git_err:
-                error_msg = f"Git error while cloning {repo_name} from org {org_name}: {str(git_err)}"
-                log.critical(
-                    f"[Shard {shard_id}] {org_name}/{repo_name} - ✗ {str(git_err)}"
-                )
-
-                # Clean up partial clone on failure
+                # Idempotency: a repo already on disk counts as handled.
                 if repo_path.exists():
-                    try:
-                        shutil.rmtree(repo_path)
-                    except OSError:
-                        pass
+                    logger.info("%s - already exists, skipping", label)
+                    record({"name": repo_name, "url": url, "status": "already_exists"})
+                    continue
 
-                if (
-                    "could not resolve host" in str(git_err).lower()
-                    or "network" in str(git_err).lower()
-                ):
-                    log.warn(
-                        f"[Shard {shard_id}] {org_name}/{repo_name} - network error, releasing for retry"
+                logger.info("%s - cloning...", label)
+                try:
+                    repo = Repo.clone_from(_authenticated_url(url), repo_path, depth=1)
+                except GitCommandError as git_err:
+                    # Git echoes the clone URL, which may carry the token: redact it.
+                    error_msg = redact(
+                        f"Git error while cloning {repo_name} from org {org_name}: {git_err}"
                     )
-                    processed_repos.append(
-                        {
-                            "name": repo_name,
-                            "url": url,
-                            "status": "released",
-                            "error": error_msg,
-                        }
-                    )
-                    # Create output work item for released
-                    workitems.outputs.create(
-                        {
-                            "name": repo_name,
-                            "url": url,
-                            "org": org_name,
-                            "status": "released",
-                            "error": error_msg,
-                        }
-                    )
-                    # Do not mark as done or failed, so it can be retried if supported
-                else:
-                    processed_repos.append(
-                        {
-                            "name": repo_name,
-                            "url": url,
-                            "status": "failed",
-                            "error": error_msg,
-                        }
-                    )
-                    # Create output work item for failure
-                    workitems.outputs.create(
-                        {
-                            "name": repo_name,
-                            "url": url,
-                            "org": org_name,
-                            "status": "failed",
-                            "error": error_msg,
-                        }
-                    )
-                    item.fail("BUSINESS", code="GIT_ERROR", message=error_msg)
-                continue
+                    logger.error("%s - clone failed: %s", label, error_msg)
+                    if repo_path.exists():
+                        shutil.rmtree(repo_path, ignore_errors=True)
 
-        except Exception as e:
-            error_msg = f"Unexpected error processing work item: {str(e)}"
-            log.exception(error_msg)
-            item.fail("APPLICATION", code="UNEXPECTED_ERROR", message=error_msg)
-            continue
+                    if any(marker in str(git_err).lower() for marker in NETWORK_ERROR_MARKERS):
+                        record(
+                            {"name": repo_name, "url": url, "status": "released", "error": error_msg}
+                        )
+                        raise ApplicationException(code="NETWORK_ERROR", message=error_msg)
 
-    # Create a summary report (idempotent - overwrites existing)
+                    record({"name": repo_name, "url": url, "status": "failed", "error": error_msg})
+                    raise BusinessException(code="GIT_ERROR", message=error_msg)
+
+                commit_hash = repo.head.commit.hexsha[:8] if repo.head.is_valid() else "unknown"
+                logger.info("%s - cloned (%s)", label, commit_hash)
+                git_repos.append(repo_path)
+                record(
+                    {"name": repo_name, "url": url, "status": "success", "commit_hash": commit_hash}
+                )
+
+    statuses = [r["status"] for r in processed_repos]
     report = {
         "shard_id": shard_id,
         "org_name": org_name,
         "total_processed": len(processed_repos),
-        "successful_clones": len(
-            [r for r in processed_repos if r["status"] == "success"]
-        ),
-        "failed_clones": len([r for r in processed_repos if r["status"] == "failed"]),
-        "released_items": len(
-            [r for r in processed_repos if r["status"] == "released"]
-        ),
-        "already_existing": len(
-            [r for r in processed_repos if r["status"] == "already_exists"]
-        ),
+        "successful_clones": statuses.count("success"),
+        "failed_clones": statuses.count("failed"),
+        "released_items": statuses.count("released"),
+        "already_existing": statuses.count("already_exists"),
         "repositories": processed_repos,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
-
     try:
-        with open(report_path, "w") as f:
-            json.dump(report, f, indent=4)
-        log.info(f"[Shard {shard_id}] Consumer task finished. Report at: {report_path}")
-    except Exception as e:
-        log.warn(f"Warning: Could not write report to {report_path}: {e}")
+        report_path.write_text(json.dumps(report, indent=4))
+        logger.info("[Shard %s] Consumer task finished. Report at: %s", shard_id, report_path)
+    except OSError as e:
+        logger.warning("Could not write report to %s: %s", report_path, e)
 
-    # Only create zip if we have successfully cloned repos
-    if git_repos:
-        try:
-            # Remove existing zip file for idempotency
-            if output_path.exists():
-                output_path.unlink()
-
-            # Zip the cloned repositories directory
-            log.info(
-                f"[Shard {shard_id}] Zipping {len(git_repos)} cloned repositories..."
-            )
-            shutil.make_archive(
-                str(output_path.with_suffix("")), "zip", root_dir=repos_dir
-            )
-            log.info(f"[Shard {shard_id}] Zipped repositories to: {output_path}")
-        except Exception as e:
-            log.critical(f"Error creating zip archive: {e}")
-    else:
-        log.info(f"[Shard {shard_id}] No repositories to zip")
-
-    # Cleanup is now handled by the manage_consumer_directory fixture.
+    if not git_repos:
+        logger.info("[Shard %s] No repositories to zip", shard_id)
+        return
+    try:
+        output_path.unlink(missing_ok=True)
+        logger.info("[Shard %s] Zipping %s cloned repositories...", shard_id, len(git_repos))
+        shutil.make_archive(str(output_path.with_suffix("")), "zip", root_dir=repos_dir)
+        logger.info("[Shard %s] Zipped repositories to: %s", shard_id, output_path)
+    except OSError as e:
+        logger.error("Error creating zip archive: %s", e)
+    # Cleanup of repos_dir is handled by the manage_consumer_directory fixture.
 
 
 @task
 def reporter():
-    """Generate comprehensive reports on work item processing status."""
-    summary_stats = {
-        "total_items_processed": 0,
-        "successful_items": 0,
-        "failed_items": 0,
-        "released_items": 0,
-        "organizations": set(),
-        "repositories": [],
-    }
+    """Summarize consumer results into a final report."""
+    logger = _logger()
+    counts = {"success": 0, "failed": 0, "released": 0, "already_exists": 0}
+    organizations: set[str] = set()
+    repositories: list[dict] = []
 
-    for item in workitems.inputs:
-        try:
-            payload = item.payload
-            if not isinstance(payload, dict):
-                log.warn(f"Skipping item with non-dict payload: {payload}")
-                item.fail(
-                    "APPLICATION",
-                    code="INVALID_PAYLOAD",
-                    message="Payload is not a dict.",
-                )
-                continue
-
-            org_name = payload.get("org")
+    for item in _inputs(logger):
+        with item:
+            payload = require_payload(item.payload)
+            org_name = payload.get("org") or get_org_name()
             if not org_name:
-                org_name = get_org_name()
-
-            if not org_name:
-                log.critical(
-                    "Organization name is required in work item payload 'org' field or ORG_NAME environment variable."
+                raise BusinessException(
+                    code="MISSING_ORG_NAME", message="Organization name is missing."
                 )
-                item.fail(
-                    "APPLICATION",
-                    code="MISSING_ORG_NAME",
-                    message="Organization name is missing.",
-                )
-                continue
 
-            log.info(f"Processing report for organization: {org_name}")
-
-            # Collect statistics from work item
             status = payload.get("status", "unknown")
-            repo_name = payload.get("name") or payload.get("Name", "unknown")
-
-            summary_stats["total_items_processed"] += 1
-            summary_stats["organizations"].add(org_name)
-
-            # Count by status
-            if status == "success":
-                summary_stats["successful_items"] += 1
-            elif status == "failed":
-                summary_stats["failed_items"] += 1
-            elif status == "released":
-                summary_stats["released_items"] += 1
-
-            # Add repository details
-            summary_stats["repositories"].append(
+            if status in counts:
+                counts[status] += 1
+            organizations.add(org_name)
+            repositories.append(
                 {
-                    "name": repo_name,
+                    "name": payload.get("name") or payload.get("Name", "unknown"),
                     "org": org_name,
                     "status": status,
                     "url": payload.get("url") or payload.get("URL"),
                     "error": payload.get("error"),
+                    "shard_id": payload.get("shard_id"),
                 }
             )
 
-            item.done()
+    total = len(repositories)
+    success_rate = counts["success"] / total * 100 if total else 0
+    summary = {
+        "total_items_processed": total,
+        "successful_items": counts["success"],
+        "failed_items": counts["failed"],
+        "released_items": counts["released"],
+        "already_existing_items": counts["already_exists"],
+        "organizations": sorted(organizations),
+        "repositories": repositories,
+    }
 
-        except Exception as e:
-            error_msg = f"Error processing report item: {str(e)}"
-            log.critical(error_msg)
-            item.fail("APPLICATION", code="UNEXPECTED_ERROR", message=error_msg)
+    logger.html("FINAL PROCESSING REPORT")
+    logger.info("Organizations processed: %s", len(organizations))
+    logger.info("Total repositories: %s", total)
+    logger.info("✅ Successful: %s", counts["success"])
+    logger.info("❌ Failed: %s", counts["failed"])
+    logger.info("🔄 Released (for retry): %s", counts["released"])
+    logger.info("📦 Already existing: %s", counts["already_exists"])
+    logger.info("📊 Success rate: %.1f%%", success_rate)
 
-    # Generate final summary
-    summary_stats["organizations"] = list(summary_stats["organizations"])
-    success_rate = (
-        (
-            summary_stats["successful_items"]
-            / summary_stats["total_items_processed"]
-            * 100
-        )
-        if summary_stats["total_items_processed"] > 0
-        else 0
-    )
-
-    log.info("=" * 50)
-    log.info("FINAL PROCESSING REPORT")
-    log.info("=" * 50)
-    log.info(f"Organizations processed: {len(summary_stats['organizations'])}")
-    log.info(f"Total repositories: {summary_stats['total_items_processed']}")
-    log.info(f"✅ Successful: {summary_stats['successful_items']}")
-    log.info(f"❌ Failed: {summary_stats['failed_items']}")
-    log.info(f"🔄 Released (for retry): {summary_stats['released_items']}")
-    log.info(f"📊 Success rate: {success_rate:.1f}%")
-    log.info("=" * 50)
-
-    # Save detailed report
     output_dir = get_output_dir() or Path("output")
-    report_file = (
-        output_dir
-        / f"final_report_{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.json"
-    )
-
+    report_file = output_dir / f"final_report_{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.json"
     try:
-        with open(report_file, "w") as f:
-            json.dump(
+        report_file.write_text(
+            json.dumps(
                 {
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-                    "summary": summary_stats,
+                    "summary": summary,
                     "success_rate_percent": success_rate,
                 },
-                f,
                 indent=4,
             )
-        log.info(f"📄 Detailed report saved to: {report_file}")
-    except Exception as e:
-        log.warn(f"Warning: Could not save detailed report: {e}")
+        )
+        logger.info("📄 Detailed report saved to: %s", report_file)
+    except OSError as e:
+        logger.warning("Could not save detailed report: %s", e)

@@ -11,6 +11,13 @@ on:
         default: '4'
         type: string
 
+env:
+  RCC_VERSION: v18.20.2
+  RCC_SHA256: 93d9d5db8a389b3bf98038c532d2445bffe3c283cd7b3ef6b9483574d964c72d
+  # RCC resolves/verifies the pinned uv tool via the GitHub release API (rate limited
+  # when anonymous); the tasks also use it for GitHub API calls and HTTPS clones.
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
 jobs:
   producer:
     #runs-on: fetch-repos-bot-runner-k8s
@@ -24,7 +31,18 @@ jobs:
         with:
           clean: true
 
-  
+      - name: Ensure RCC ${{ env.RCC_VERSION }}
+        run: |
+          # conda.yaml uses the RCC schema-v1 provider shorthand (needs RCC >= v18.20.1).
+          if ! rcc version 2>/dev/null | grep -qx "${RCC_VERSION}"; then
+            echo "Installing RCC ${RCC_VERSION}..."
+            curl -fsSL -o rcc "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+            echo "${RCC_SHA256}  rcc" | sha256sum -c -
+            chmod +x rcc
+            sudo mv rcc /usr/local/bin/rcc
+          fi
+          rcc version
+
       - name: Disable RCC telemetry
         run: |
           echo "Disabling RCC telemetry..."
@@ -80,16 +98,17 @@ jobs:
         with:
           clean: true
 
-      - name: Ensure RCC is installed
+      - name: Ensure RCC ${{ env.RCC_VERSION }}
         run: |
-          if ! command -v rcc &> /dev/null; then
-            echo "RCC not found. Downloading..."
-            curl -o rcc https://github.com/joshyorko/rcc/releases/download/v18.8.0/rcc-linux64
+          # conda.yaml uses the RCC schema-v1 provider shorthand (needs RCC >= v18.20.1).
+          if ! rcc version 2>/dev/null | grep -qx "${RCC_VERSION}"; then
+            echo "Installing RCC ${RCC_VERSION}..."
+            curl -fsSL -o rcc "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+            echo "${RCC_SHA256}  rcc" | sha256sum -c -
             chmod +x rcc
-            sudo mv rcc /usr/local/bin/
-          else
-            echo "RCC is already installed."
+            sudo mv rcc /usr/local/bin/rcc
           fi
+          rcc version
 
       - name: Disable RCC telemetry
         run: |
@@ -157,16 +176,17 @@ jobs:
         with:
           clean: true
 
-      - name: Ensure RCC is installed
+      - name: Ensure RCC ${{ env.RCC_VERSION }}
         run: |
-          if ! command -v rcc &> /dev/null; then
-            echo "RCC not found. Downloading..."
-            curl -o rcc https://downloads.robocorp.com/rcc/releases/latest/linux64/rcc
+          # conda.yaml uses the RCC schema-v1 provider shorthand (needs RCC >= v18.20.1).
+          if ! rcc version 2>/dev/null | grep -qx "${RCC_VERSION}"; then
+            echo "Installing RCC ${RCC_VERSION}..."
+            curl -fsSL -o rcc "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+            echo "${RCC_SHA256}  rcc" | sha256sum -c -
             chmod +x rcc
-            sudo mv rcc /usr/local/bin/
-          else
-            echo "RCC is already installed."
+            sudo mv rcc /usr/local/bin/rcc
           fi
+          rcc version
 
       - name: Disable RCC telemetry
         run: |
@@ -242,16 +262,17 @@ jobs:
         with:
           clean: true
 
-      - name: Ensure RCC is installed
+      - name: Ensure RCC ${{ env.RCC_VERSION }}
         run: |
-          if ! command -v rcc &> /dev/null; then
-            echo "RCC not found. Downloading..."
-            curl -o rcc https://downloads.robocorp.com/rcc/releases/latest/linux64/rcc
+          # conda.yaml uses the RCC schema-v1 provider shorthand (needs RCC >= v18.20.1).
+          if ! rcc version 2>/dev/null | grep -qx "${RCC_VERSION}"; then
+            echo "Installing RCC ${RCC_VERSION}..."
+            curl -fsSL -o rcc "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+            echo "${RCC_SHA256}  rcc" | sha256sum -c -
             chmod +x rcc
-            sudo mv rcc /usr/local/bin/
-          else
-            echo "RCC is already installed."
+            sudo mv rcc /usr/local/bin/rcc
           fi
+          rcc version
 
       - name: Disable RCC telemetry
         run: rcc config identity -t
