@@ -18,6 +18,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -41,7 +42,7 @@ from actions.work_items import (
 from robocorp import log
 from robocorp.tasks import setup, task
 
-from fetchbot import artifacts, config, faults, github
+from fetchbot import artifacts, config, faults, github, secrets
 from fetchbot.reconcile import reconcile
 
 NETWORK_ERROR_MARKERS = (
@@ -56,6 +57,9 @@ NETWORK_ERROR_MARKERS = (
     "early eof",
 )
 ALLOWED_SCHEMES = {"https", "http", "file", "ssh", "git"}
+# GitHub-style names only: they become path components (artifacts, JATT workspace).
+NAME_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
+ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -77,11 +81,7 @@ def _logger() -> RobotLog:
 @setup
 def _protect_secrets(task):
     """Keep the token out of Robocorp's auto-instrumented logs for every task."""
-    token = _github_token()
-    if token:
-        log.hide_from_output(token)
-    for name in ("token", "clone_url", "authorization", "headers"):
-        log.add_sensitive_variable_name(name)
+    secrets.protect_logs()
     yield
 
 
@@ -92,14 +92,6 @@ def _strip_userinfo(url: str) -> str:
         if parts.port:
             host += f":{parts.port}"
         return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
-    return url
-
-
-def _authenticated_url(url: str) -> str:
-    token = _github_token()
-    if token and url.startswith("https://"):
-        scheme, rest = url.split("//", 1)
-        return f"{scheme}//x-access-token:{token}@{rest}"
     return url
 
 
@@ -172,6 +164,9 @@ def _classify_row(org: str, index: int, row, seen: set[str]) -> dict:
         return entry
     name = name.strip()
     entry.update(repo_key=f"{org}/{name}", name=name)
+    if not NAME_RE.match(name):
+        entry["reason"] = "INVALID_NAME"
+        return entry
     if not isinstance(url, str) or not url.strip():
         entry["reason"] = "MISSING_URL"
         return entry
@@ -201,6 +196,11 @@ def producer():
             logger.info("Production already complete for %s (%s expected); nothing to do",
                         cfg.run_id, len(previous.get("entries", [])))
             return
+        # Production was interrupted: some seeds may be released and items published
+        # already. Redoing it could drop identities or duplicate items, so refuse; the
+        # manifest stays incomplete and the run reconciles as INCOMPLETE. Start a new run.
+        raise RuntimeError(f"Production of {cfg.run_id} was interrupted earlier; "
+                           "it cannot be resumed safely. Start a new FRB_RUN_ID.")
     manifest = {"run_id": cfg.run_id, "complete": False, "entries": [], "seed_failures": [],
                 "seeds": 0, "enqueued": 0, "started_at": _now()}
     _write_json(cfg.manifest_path, manifest)  # visible as incomplete until production ends
@@ -216,6 +216,9 @@ def producer():
                     if not org:
                         raise BusinessException(code="MISSING_ORG_NAME",
                                                 message="Seed payload needs 'org' (or ORG_NAME).")
+                    if not ORG_RE.match(str(org)):
+                        raise BusinessException(code="INVALID_ORG_NAME",
+                                                message="'org' must be a GitHub org/user name")
                     if "repos" in payload:
                         rows = payload["repos"]
                         if not isinstance(rows, list):
@@ -279,8 +282,10 @@ def _clone_and_archive(cfg, payload: dict, attempt_id: str, scratch: Path, item_
     from git.exc import GitCommandError
 
     try:
+        clean_url = _strip_userinfo(url)  # credentials never travel in the URL
         with log.suppress_variables():
-            repo = Repo.clone_from(_authenticated_url(url), target, depth=1)
+            repo = Repo.clone_from(clean_url, target, depth=1,
+                                   env={**os.environ, **secrets.git_auth_env(clean_url)})
     except GitCommandError as git_err:
         stderr = str(getattr(git_err, "stderr", "") or git_err)
         lines = [ln.strip(" '\"") for ln in stderr.splitlines()]
@@ -295,6 +300,10 @@ def _clone_and_archive(cfg, payload: dict, attempt_id: str, scratch: Path, item_
                                 message=f"Git error cloning {key}: {detail[-300:]}") from None
     commit = repo.head.commit.hexsha[:12] if repo.head.is_valid() else "empty"
     repo.close()
+    token = secrets.github_token()
+    if token and token in (target / ".git" / "config").read_text(errors="replace"):
+        raise ApplicationException(code="CREDENTIAL_IN_CLONE",
+                                   message="refusing to archive a clone whose config holds a token")
     item_log.line(f"cloned commit={commit}")
 
     archive = cfg.artifacts_dir / "repos" / artifacts.safe_name(key) / f"{attempt_id}.zip"
@@ -376,6 +385,9 @@ def _attempt_logs(cfg) -> list[dict]:
         try:
             with open(path, encoding="utf-8") as handle:
                 header = json.loads(handle.readline())
+                # An attempt that wrote its finish line was released by the SDK (e.g. a
+                # malformed item failed with no output); only unfinished ones are abandoned.
+                header["finished"] = any("finished status=" in line for line in handle)
         except (OSError, ValueError):
             continue
         header["log"] = {"path": cfg.relative(path)}
@@ -387,6 +399,7 @@ def _attempt_logs(cfg) -> list[dict]:
 
 def _launches(cfg) -> list[dict]:
     launches = []
+    current = Path(os.environ["FRB_LAUNCH_DIR"]).resolve() if os.getenv("FRB_LAUNCH_DIR") else None
     for launch in sorted(cfg.logs_dir.glob("*/launch-*")):
         html = launch / "log.html"
         robolog = launch / "output.robolog"  # streamed; survives a killed process
@@ -395,7 +408,8 @@ def _launches(cfg) -> list[dict]:
             "launch": launch.name,
             "log_html": cfg.relative(html) if html.exists() else None,
             "robolog": cfg.relative(robolog) if robolog.exists() else None,
-            "terminated_early": not html.exists(),
+            "running": launch.resolve() == current,
+            "terminated_early": not html.exists() and launch.resolve() != current,
             "items": len(list((launch / "items").glob("*.log"))),
         })
     return launches
@@ -426,14 +440,12 @@ def _final_archive(cfg, report: dict) -> dict:
             if ident["status"] != "succeeded":
                 continue
             ref = ident["final"]["artifact"]
-            info = zipfile.ZipInfo(f"repos/{artifacts.safe_name(ident['repo_key'])}.zip",
-                                   date_time=(1980, 1, 1, 0, 0, 0))
-            bundle.writestr(info, (cfg.run_dir / ref["path"]).read_bytes())
+            artifacts.add_file(bundle, cfg.run_dir / ref["path"],
+                               f"repos/{artifacts.safe_name(ident['repo_key'])}.zip")
             count += 1
         for extra in (cfg.manifest_path, cfg.final_dir / "results.csv"):
             if extra.exists():
-                info = zipfile.ZipInfo(extra.name, date_time=(1980, 1, 1, 0, 0, 0))
-                bundle.writestr(info, extra.read_bytes())
+                artifacts.add_file(bundle, extra, extra.name)
     os.replace(tmp, path)
     ref = artifacts.describe(path, cfg.run_dir)
     ref["repositories"] = count
@@ -472,7 +484,12 @@ def reporter():
     )
     cfg.final_dir.mkdir(parents=True, exist_ok=True)
     _write_csv(cfg.final_dir / "results.csv", report["identities"])
-    report["final_archive"] = _final_archive(cfg, report)
+    _write_json(cfg.final_dir / "report.json", report)  # evidence first, packaging second
+    try:
+        report["final_archive"] = _final_archive(cfg, report)
+    except OSError as exc:
+        report["final_archive"] = {"error": f"{type(exc).__name__}: {exc}"}
+        report["issues"].append({"kind": "final_archive_failed", "detail": str(exc)})
     _write_json(cfg.final_dir / "report.json", report)
 
     from dashboard import render

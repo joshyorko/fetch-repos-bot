@@ -137,14 +137,14 @@ def apply_role_env(role: str, cfg: RunConfig | None = None) -> RunConfig:
             "classic compatibility fixtures, not this pipeline."
         )
     if "sqlite" in adapter.lower():
+        # Enforced, not defaulted: an inherited RC_WORKITEM_DB_PATH could put several
+        # runs in one DB, and the SDK's orphan recovery is not queue-scoped. Relocate
+        # runs with FRB_STATE_DIR instead.
         cfg.run_dir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("RC_WORKITEM_DB_PATH", str(cfg.run_dir / "workitems.db"))
-        db_path = Path(os.environ["RC_WORKITEM_DB_PATH"])
-        if not db_path.is_absolute():
-            raise ConfigError("RC_WORKITEM_DB_PATH must be absolute so all workers share it.")
-        if ROBOT_ROOT / "output" in db_path.resolve().parents:
-            raise ConfigError("Keep the SQLite DB outside output/ (RCC's artifacts dir).")
-    os.environ.setdefault("RC_WORKITEM_FILES_DIR", str(cfg.run_dir / "work_item_files"))
+        _set("RC_WORKITEM_DB_PATH", str(cfg.run_dir / "workitems.db"))
+        if ROBOT_ROOT / "output" in cfg.run_dir.resolve().parents:
+            raise ConfigError("Keep FRB_STATE_DIR outside output/ (RCC's artifacts dir).")
+    _set("RC_WORKITEM_FILES_DIR", str(cfg.run_dir / "work_item_files"))
     inp, out = cfg.queues_for(role)
     _set("RC_WORKITEM_QUEUE_NAME", inp)
     _set("RC_WORKITEM_OUTPUT_QUEUE_NAME", out)

@@ -3,6 +3,9 @@
 # Keep per-attempt Robocorp logs small: log calls into these helpers, not every
 # loop iteration inside them (archiving iterates over every file of a repo).
 log_filter_rules = [
+    # Never instrument the secret helpers: their return values ARE the credentials,
+    # and they run before hide_from_output() is registered.
+    { name = "fetchbot.secrets", kind = "exclude" },
     { name = "fetchbot.artifacts", kind = "log_on_project_call" },
     { name = "fetchbot.reconcile", kind = "log_on_project_call" },
     { name = "fetchbot.faults", kind = "log_on_project_call" },

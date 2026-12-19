@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -22,20 +23,24 @@ def safe_name(value: str) -> str:
     return f"{cleaned}-{hashlib.sha256(value.encode()).hexdigest()[:8]}"
 
 
+def add_file(archive: zipfile.ZipFile, path: Path, arcname: str, mode: int | None = None) -> None:
+    """Stream one file into ``archive`` with a fixed timestamp (deterministic, low memory)."""
+    info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = archive.compression
+    info.external_attr = ((mode if mode is not None else path.stat().st_mode) & 0o777) << 16
+    with open(path, "rb") as src, archive.open(info, "w", force_zip64=True) as dest:
+        shutil.copyfileobj(src, dest, 1 << 20)
+
+
 def zip_directory(source: Path, destination: Path) -> None:
     """Deterministic zip of ``source`` (sorted entries, fixed timestamps), written atomically."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_name(destination.name + ".partial")
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
         for path in sorted(source.rglob("*")):
-            rel = path.relative_to(source)
             if path.is_symlink() or not path.is_file():
                 continue
-            info = zipfile.ZipInfo(rel.as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (path.stat().st_mode & 0o777) << 16
-            with open(path, "rb") as handle:
-                archive.writestr(info, handle.read())
+            add_file(archive, path, path.relative_to(source).as_posix())
     os.replace(tmp, destination)
 
 

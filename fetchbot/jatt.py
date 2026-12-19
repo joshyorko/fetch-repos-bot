@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,10 @@ from fetchbot import artifacts, config
 JAT_REPO = os.getenv("FRB_JATT_REPO", "https://github.com/joshyorko/josh-all-the-things.git")
 JAT_COMMIT = os.getenv("FRB_JATT_REF", "240d392c674c17a15daf1347ae0f3195731aabc3")
 JAT_RCC_VERSION = "v18.20.0"  # src/jat/rcc_artifacts.py EXPECTED_RCC_VERSION at JAT_COMMIT
+
+
+NAME_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
+ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 
 class JattError(RuntimeError):
@@ -110,12 +115,17 @@ def ensure_run(cfg: config.RunConfig) -> dict:
     return report
 
 
-def _safe_extract(archive: Path, target: Path) -> int:
+def _safe_extract(archive: Path, target: Path, root: Path) -> int:
+    """Extract under ``target``; every path must stay inside the trusted ``root``."""
+    root = root.resolve()
+    target = target.resolve()
+    if root not in target.parents:
+        raise JattError(f"extraction target escapes the workspace: {target}")
     count = 0
     with zipfile.ZipFile(archive) as zf:
         for member in zf.infolist():
             dest = (target / member.filename).resolve()
-            if target.resolve() not in dest.parents and dest != target.resolve():
+            if target not in dest.parents:
                 raise JattError(f"unsafe path in {archive.name}: {member.filename}")
             if member.is_dir():
                 continue
@@ -142,7 +152,9 @@ def build_workspace(cfg: config.RunConfig, report: dict) -> tuple[Path, dict]:
         if not ok:
             raise JattError(f"{ident['repo_key']}: artifact no longer verifies ({why})")
         org, _, name = ident["repo_key"].partition("/")
-        files = _safe_extract(cfg.run_dir / ref["path"], ws / "repos" / org / name)
+        if not (ORG_RE.match(org) and NAME_RE.match(name)):
+            raise JattError(f"refusing unsafe repository identity {ident['repo_key']!r}")
+        files = _safe_extract(cfg.run_dir / ref["path"], ws / "repos" / org / name, ws / "repos")
         included.append({"repo_key": ident["repo_key"], "files": files, "sha256": ref["sha256"],
                          "commit": ident["final"].get("commit")})
     evidence = ws / "fetch-repos-report"
@@ -196,6 +208,11 @@ def _jat(jat_dir: Path, *args: str, timeout: int = 7200) -> dict:
 
 
 def main() -> int:
+    if not os.getenv("FRB_RUN_ID"):
+        org = os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "input"
+        os.environ["FRB_RUN_ID"] = (f"jatt-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-"
+                                    f"{re.sub(r'[^A-Za-z0-9-]', '-', org)[:24]}")
+        _log(f"new run {os.environ['FRB_RUN_ID']}")
     cfg = config.apply_role_env("helper")
     rcc_env = os.getenv("FRB_JATT_RCC_ENVIRONMENT", "off")
     if rcc_env not in {"off", "auto", "required"}:
@@ -215,17 +232,19 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     org = (index["repositories"][0]["repo_key"].split("/")[0] if index["repositories"] else "empty")
     haul = out_dir / f"{org}-{cfg.run_id}.haul.tar.zst"
-    if haul.exists():
-        haul.unlink()  # JAT outputs are create-only
+    staged = out_dir / f".{haul.name}.partial"
+    if staged.exists():
+        staged.unlink()  # JAT outputs are create-only; build to a staging name
     _log(f"building capsule from {ws} ({len(index['repositories'])} repos) with JAT {JAT_COMMIT[:12]}")
-    build_args = ["build", "--folder", str(ws), "--output", str(haul),
+    build_args = ["build", "--folder", str(ws), "--output", str(staged),
                   "--capture-mode", "full-repository", "--rcc-environment", rcc_env]
     if rcc_env != "off":
         build_args += ["--rcc-robot", str(ws / "fetch-repos-bot" / "robot.yaml")]
     build = _jat(jat_dir, *build_args)
-    if not haul.is_file():
-        raise JattError(f"JAT reported success but {haul} is missing")
-    inspect = _jat(jat_dir, "inspect", "--haul", str(haul))
+    if not staged.is_file():
+        raise JattError(f"JAT reported success but {staged} is missing")
+    inspect = _jat(jat_dir, "inspect", "--haul", str(staged))
+    os.replace(staged, haul)  # a previous capsule is replaced only after inspection passed
     receipt = {
         "run_id": cfg.run_id,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

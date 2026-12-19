@@ -23,6 +23,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -60,6 +61,35 @@ VERDICT_UI = {
 def _headless() -> bool:
     flag = (os.getenv("ASSISTANT_HEADLESS") or os.getenv("RC_ASSISTANT_HEADLESS") or "").lower()
     return flag in {"1", "true", "yes", "on"} or os.getenv("CI", "").lower() in {"1", "true"}
+
+
+def choose_view() -> str | None:
+    """Pick flet's presentation before opening the window.
+
+    The flet desktop client on Linux is a native binary that dynamically links
+    libmpv.so.2 (and a GTK stack). Hosts without it (e.g. immutable/minimal
+    desktops) fail with "Flet app failed to start within 30 seconds". In that
+    case serve the same UI in the browser (flet web mode; flet-web + FastAPI are
+    pinned in conda.yaml). FRB_ASSISTANT_VIEW=web|desktop overrides detection.
+    Returns a human-readable reason when falling back, else None.
+    """
+    choice = os.getenv("FRB_ASSISTANT_VIEW", "auto").lower()
+    if choice == "web":
+        os.environ["FLET_FORCE_WEB_SERVER"] = "1"
+        return "FRB_ASSISTANT_VIEW=web"
+    if choice == "desktop" or os.name == "nt" or sys.platform == "darwin":
+        return None
+    import ctypes.util
+
+    reason = None
+    lib = ctypes.util.find_library("mpv") or ""
+    if ".so.2" not in lib:
+        reason = f"desktop client needs libmpv.so.2 (found: {lib or 'none'})"
+    elif not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        reason = "no DISPLAY/WAYLAND_DISPLAY"
+    if reason:
+        os.environ["FLET_FORCE_WEB_SERVER"] = "1"
+    return reason
 
 
 def _open(path: Path) -> None:
@@ -176,6 +206,7 @@ class FetchReposAssistant:
         self.lock = threading.RLock()
         self.state = RunState()
         self.dialog_open = False  # refresh_dialog() only works once run_dialog() opened a page
+        self.busy = threading.Lock()  # serializes recover/resume
         self.form = {"org": os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "",
                      "workers": int(os.getenv("FRB_MAX_WORKERS", "4")),
                      "require_success": False, "open_dashboard": True, "jatt": False}
@@ -218,8 +249,8 @@ class FetchReposAssistant:
                                          timeout=20).stdout.strip()
             except (OSError, subprocess.TimeoutExpired):
                 version = "unknown"
-            ok = bool(re.match(r"v(\d+)\.(\d+)", version)) and tuple(
-                map(int, re.match(r"v(\d+)\.(\d+)", version).groups())) >= (18, 20)
+            m = re.match(r"v(\d+)\.(\d+)\.(\d+)", version)
+            ok = bool(m) and tuple(map(int, m.groups())) >= (18, 20, 1)
             checks.append(("check_circle" if ok else "warning_amber", GREEN if ok else AMBER,
                            f"RCC {version}" + ("" if ok else " (need ≥ v18.20.1)")))
         else:
@@ -278,7 +309,7 @@ class FetchReposAssistant:
                     ui.close_row()
             ui.open_row()
             ui.add_next_ui_button("Start run", self.start)
-            ui.add_button("Close", lambda: ui.close_dialog())
+            ui.add_button("Close", self.close)
             ui.close_row()
 
         self._render(build)
@@ -354,22 +385,48 @@ class FetchReposAssistant:
         if proc.returncode != 0:
             state.error = f"JATT failed (rc={proc.returncode}); see {state.run_dir / 'logs/console/jatt.log'}"
 
-    def cancel(self) -> None:
-        proc = self.state.proc
-        if not proc or proc.poll() is not None:
-            return
-        self.state.cancelled = True
-        self.state.stage_detail = "cancelling…"
+    def close(self) -> None:
+        """Close the window. rpaframework-assistant 7.0.0 has no public close keyword;
+        its submit buttons close through the same flet view, without form validation here."""
+        threading.Thread(target=self.cancel, daemon=True).start()
+        client = getattr(self.ui, "_client", None)
+        closer = getattr(getattr(client, "_background_flet", None), "close_flet_view", None)
+        if closer:
+            closer()
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            for _ in range(100):
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.1)
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    def cancel(self) -> bool:
+        """Stop the pipeline and *every* process in its group (workers included).
+
+        Returns True only once the whole group is gone, so recovery can never race a
+        live worker."""
+        proc = self.state.proc
+        if not proc:
+            return True
+        pgid = proc.pid  # start_new_session=True: the pipeline leads its own group
+        if proc.poll() is None:
+            self.state.cancelled = True
+            self.state.stage_detail = "cancelling…"
+        for sig, wait_s in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 10.0)):
+            if not self._group_alive(pgid):
+                break
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.time() + wait_s
+            while time.time() < deadline and self._group_alive(pgid):
+                proc.poll()
+                time.sleep(0.2)
+        proc.poll()
+        return not self._group_alive(pgid)
 
     def _reconcile_after_cancel(self, base_env: dict) -> None:
         """Run the Reporter anyway so the cancelled run is explicitly accounted for."""
@@ -437,15 +494,34 @@ class FetchReposAssistant:
 
     # ----------------------------------------------------------------- results
     def recover_and_resume(self) -> None:
-        """Return orphaned reservations to the queue, then continue the same run."""
-        base_env = dict(os.environ)
-        env = self._pipeline_env(base_env)
-        env.update(FRB_CONFIRM_WORKERS_STOPPED="1", FRB_ORPHAN_MINUTES="0")
-        rcc = _rcc()
-        if rcc:
-            subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "--dev", "-t",
-                            "RecoverOrphanedItems", "--silent"], cwd=ROOT, env=env,
-                           capture_output=True, timeout=600)
+        """Return orphaned reservations to the queue, then continue the same run.
+
+        Serialized, and only after the previous pipeline's whole process group is gone;
+        a failed recovery is shown instead of restarting workers."""
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            if not self.cancel():
+                self.state.error = "Workers from the previous attempt are still running; not recovering."
+                self.show_results()
+                return
+            base_env = dict(os.environ)
+            env = self._pipeline_env(base_env)
+            env.update(FRB_CONFIRM_WORKERS_STOPPED="1", FRB_ORPHAN_MINUTES="0")
+            rcc = _rcc()
+            if not rcc:
+                self.state.error = "rcc not found on PATH"
+                self.show_results()
+                return
+            rec = subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "--dev", "-t",
+                                  "RecoverOrphanedItems", "--silent"], cwd=ROOT, env=env,
+                                 capture_output=True, text=True, timeout=600)
+            if rec.returncode != 0:
+                self.state.error = f"Recovery failed (rc={rec.returncode}): {(rec.stderr or rec.stdout)[-400:]}"
+                self.show_results()
+                return
+        finally:
+            self.busy.release()
         self.state.report, self.state.error, self.state.cancelled = None, None, False
         self.state.started = time.time()
         threading.Thread(target=self._run, args=(base_env, True), daemon=True).start()
@@ -511,7 +587,7 @@ class FetchReposAssistant:
                 ui.close_row()
             ui.open_row()
             ui.add_button("New run", lambda: self.show_setup())
-            ui.add_button("Close", lambda: ui.close_dialog())
+            ui.add_button("Close", self.close)
             ui.close_row()
 
         self._render(build)
@@ -538,7 +614,15 @@ def run_headless() -> None:
 @task
 def assistant_org():
     """Guided launcher and live monitor for a Fetch Repos Bot run."""
+    from fetchbot import secrets
+
+    secrets.protect_logs()  # this task does not load tasks.py, so register redaction here
     if _headless():
         run_headless()
         return
+    reason = choose_view()
+    if reason:
+        port = os.environ.setdefault("FLET_SERVER_PORT", "8550")
+        print(f"[assistant] opening in your browser at http://127.0.0.1:{port} ({reason}). "
+              "Install libmpv2 for the desktop window, or set FRB_ASSISTANT_VIEW=desktop.", flush=True)
     FetchReposAssistant().run()

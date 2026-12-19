@@ -59,7 +59,7 @@ jobs:
           echo "${RCC_SHA256}  $RUNNER_TEMP/bin/rcc" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bin/rcc"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          rcc config identity -t
+          "$RUNNER_TEMP/bin/rcc" config identity -t  # GITHUB_PATH applies from the next step
 
       - name: Run pipeline
         id: pipeline

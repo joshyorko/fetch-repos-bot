@@ -103,10 +103,26 @@ def reconcile(
         issues.append({"kind": "duplicate_result", "attempt_id": attempt,
                        "detail": "the same attempt was published more than once"})
 
+    # Every queue item is accounted by id first, so unfinished claims can never hide
+    # behind a duplicate or an unexpected identity.
+    for item in repo_items:
+        state, key = item.get("state"), _payload(item).get("repo_key")
+        if state == PENDING:
+            issues.append({"kind": "pending", "repo_key": key, "item_id": item["id"],
+                           "detail": "never reserved by a worker"})
+        elif state == IN_PROGRESS:
+            issues.append({"kind": "still_reserved", "repo_key": key, "item_id": item["id"],
+                           "detail": "claimed by a worker that did not release it "
+                                     "(interrupted?); recover only after workers stop"})
+        elif state not in (COMPLETED, FAILED):
+            issues.append({"kind": "unknown_state", "repo_key": key, "item_id": item["id"],
+                           "detail": str(state)})
+
     resulted_attempts = set(seen_attempts)
     abandoned_by_key: dict[str, list[dict]] = defaultdict(list)
     for entry in attempt_logs:
-        if entry.get("attempt_id") not in resulted_attempts:
+        # No result and no finish line: the worker died mid-attempt.
+        if entry.get("attempt_id") not in resulted_attempts and not entry.get("finished"):
             abandoned_by_key[_key(entry.get("repo_key")) or ""].append(entry)
 
     identities: list[dict] = []
@@ -134,8 +150,10 @@ def reconcile(
             issues.append({"kind": "duplicate_item", "repo_key": entry["repo_key"],
                            "detail": f"{len(items)} queue items share this identity",
                            "item_ids": [i["id"] for i in items]})
-        item = items[0]
-        record.update(item_id=item["id"], item_state=item.get("state"))
+        unfinished = [i for i in items if i.get("state") not in (COMPLETED, FAILED)]
+        item = unfinished[0] if unfinished else items[0]
+        record.update(item_id=item["id"], item_state=item.get("state"),
+                      item_ids=[i["id"] for i in items])
 
         own = [r for r in results_by_key.get(key, []) if _payload(r).get("source_item_id") == item["id"]]
         foreign = [r for r in results_by_key.get(key, []) if r not in own]
@@ -151,13 +169,8 @@ def reconcile(
         state = item.get("state")
         if state == PENDING:
             record.update(status="unfinished", reason="PENDING")
-            issues.append({"kind": "pending", "repo_key": entry["repo_key"], "item_id": item["id"],
-                           "detail": "never reserved by a worker"})
         elif state == IN_PROGRESS:
             record.update(status="unfinished", reason="STILL_RESERVED")
-            issues.append({"kind": "still_reserved", "repo_key": entry["repo_key"], "item_id": item["id"],
-                           "detail": "claimed by a worker that did not release it "
-                                     "(interrupted?); recover only after workers stop"})
         elif state == FAILED:
             record.update(
                 status="failed",
@@ -186,7 +199,6 @@ def reconcile(
                     record.update(status="failed", reason="ARTIFACT_UNVERIFIED", message=why)
         else:
             record.update(status="unfinished", reason=f"STATE_{state}")
-            issues.append({"kind": "unknown_state", "repo_key": entry["repo_key"], "detail": str(state)})
 
         if final is not None:
             record["final"] = {
@@ -282,7 +294,9 @@ def _workers(results: list[dict], attempt_logs: list[dict], resulted: set[str]) 
             continue
         s = slot(a.get("worker_id"))
         s["attempts"] += 1
-        s["abandoned"] += 1
-        s["spans"].append({"repo_key": a.get("repo_key"), "status": "abandoned",
-                           "started_at": a.get("started_at"), "ended_at": a.get("last_seen_at")})
+        status = "failed" if a.get("finished") else "abandoned"  # finished = failed without output
+        s["failed" if a.get("finished") else "abandoned"] += 1
+        s["spans"].append({"repo_key": a.get("repo_key") or f"item:{(a.get('item_id') or '')[:8]}",
+                           "status": status, "started_at": a.get("started_at"),
+                           "ended_at": a.get("last_seen_at")})
     return sorted(stats.values(), key=lambda s: s["worker_id"])

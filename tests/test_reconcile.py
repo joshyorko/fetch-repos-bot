@@ -65,6 +65,28 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(r["counts"]["still_reserved"], 1)
         self.assertEqual(r["counts"]["abandoned_attempts"], 1)
 
+    def test_duplicate_items_both_reserved_are_all_counted(self):
+        r = reconcile(manifest("o/a"), [item("1", "o/a", "IN_PROGRESS"), item("2", "o/a", "IN_PROGRESS")],
+                      [], OK)
+        self.assertFalse(r["complete"])
+        self.assertEqual(r["counts"]["still_reserved"], 2)
+        self.assertEqual(r["counts"]["unfinished"], 1)
+        self.assertGreaterEqual(r["counts"]["duplicates"], 1)
+
+    def test_unexpected_reserved_item_is_still_reserved(self):
+        bad = {"id": "9", "state": "IN_PROGRESS", "payload": {"oops": True}}
+        r = reconcile(manifest("o/a"), [item("1", "o/a"), bad], [result("r1", "o/a", "1")], OK)
+        self.assertEqual(r["counts"]["still_reserved"], 1)
+        self.assertFalse(r["complete"])
+
+    def test_finished_attempt_without_result_is_not_abandoned(self):
+        bad = {"id": "9", "state": "FAILED", "payload": {"oops": True}, "error_code": "MISSING_FIELDS"}
+        r = reconcile(manifest("o/a"), [item("1", "o/a"), bad], [result("r1", "o/a", "1")], OK,
+                      attempt_logs=[{"attempt_id": "z", "item_id": "9", "worker_id": "w1",
+                                     "finished": True}])
+        self.assertEqual(r["counts"]["abandoned_attempts"], 0)
+        self.assertEqual(sum(w["abandoned"] for w in r["workers"]), 0)
+
     def test_pending_blocks_completeness(self):
         r = reconcile(manifest("o/a"), [item("1", "o/a", "PENDING")], [], OK)
         self.assertEqual((r["complete"], r["counts"]["pending"]), (False, 1))
