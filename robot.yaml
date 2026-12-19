@@ -24,6 +24,8 @@ tasks:
     shell: python -m fetchbot.launch reporter
   Dashboard:
     shell: python -m fetchbot.launch dashboard
+  JATT:  # fetch an org (or reuse FRB_RUN_ID) and pack it into a Josh's All the Things capsule
+    shell: python -m fetchbot.jatt
   AssistantOrg:
     shell: python -m robocorp.tasks run assistant.py -t assistant_org
 
@@ -34,6 +36,8 @@ devTasks:
     shell: python -m fetchbot.queues recover
   UnitTests:
     shell: python -m unittest discover -s tests -v
+  InjectMalformedItem:  # acceptance only; requires FRB_ALLOW_FAULT_INJECTION=1
+    shell: python -m fetchbot.queues inject-malformed
 
 environmentConfigs:
   - environment_windows_amd64_freeze.yaml

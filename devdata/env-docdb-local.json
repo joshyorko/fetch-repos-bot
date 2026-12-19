@@ -1,0 +1,8 @@
+{
+  "_comment": "Example only (local MongoDB, never for live jobs; live jobs set DOCDB_* in job env). Queue names come from FRB_RUN_ID. Workers on several hosts also need FRB_STATE_DIR on shared storage. Not exercised by CI.",
+  "RC_WORKITEM_ADAPTER": "DocumentDBAdapter",
+  "DOCDB_URI": "mongodb://qauser:qapassword@localhost:27017/qa_workitems?authSource=admin&retryWrites=false",
+  "DOCDB_DATABASE": "qa_workitems",
+  "RC_WORKITEM_ORPHAN_TIMEOUT_MINUTES": "30",
+  "RC_WORKITEM_FILE_SIZE_THRESHOLD": "1000000"
+}

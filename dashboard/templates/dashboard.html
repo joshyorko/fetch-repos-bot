@@ -234,7 +234,7 @@
       <tbody>{% for w in workers %}<tr><td class="mono">{{ w.worker_id }}</td><td class="num">{{ w.attempts }}</td>
         <td class="num">{{ w.succeeded }}</td><td class="num">{{ w.failed }}</td><td class="num">{{ w.abandoned }}</td>
         <td class="num">{{ w.busy }}</td>
-        <td>{% for l in w.launches %}{% if l.log_html %}<a href="{{ l.log_html }}">{{ l.launch }}</a>{% else %}{{ l.launch }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endfor %}</tbody></table>
+        <td>{% for l in w.launches %}{% if l.log_html %}<a href="{{ l.log_html }}">{{ l.launch }}</a>{% elif l.robolog %}<a href="{{ l.robolog }}" title="process ended before log.html was written">{{ l.launch }} (robolog)</a>{% else %}{{ l.launch }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endfor %}</tbody></table>
       {% else %}<div class="empty">No workers ran (nothing was pending).</div>{% endif %}
     </div>
     <div class="card">

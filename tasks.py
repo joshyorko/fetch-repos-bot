@@ -389,10 +389,13 @@ def _launches(cfg) -> list[dict]:
     launches = []
     for launch in sorted(cfg.logs_dir.glob("*/launch-*")):
         html = launch / "log.html"
+        robolog = launch / "output.robolog"  # streamed; survives a killed process
         launches.append({
             "label": launch.parent.name,
             "launch": launch.name,
             "log_html": cfg.relative(html) if html.exists() else None,
+            "robolog": cfg.relative(robolog) if robolog.exists() else None,
+            "terminated_early": not html.exists(),
             "items": len(list((launch / "items").glob("*.log"))),
         })
     return launches

@@ -75,7 +75,20 @@ def recover() -> int:
     return 0
 
 
+def inject_malformed() -> int:
+    """Test-only: put an item without identity/URL into the repos queue."""
+    if os.getenv("FRB_ALLOW_FAULT_INJECTION") != "1":
+        print("Refusing: test-only command (set FRB_ALLOW_FAULT_INJECTION=1).", file=sys.stderr)
+        return 2
+    cfg, adapter = _adapter()
+    item_id = adapter.seed_input(payload={"run_id": cfg.run_id, "oops": "no identity, no URL"},
+                                 queue_name=cfg.repos_queue)
+    print(json.dumps({"injected": item_id, "queue": cfg.repos_queue}))
+    return 0
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    sys.exit({"status": status, "inspect": inspect, "recover": recover}.get(
+    sys.exit({"status": status, "inspect": inspect, "recover": recover,
+                      "inject-malformed": inject_malformed}.get(
         command, lambda: (print("usage: python -m fetchbot.queues {status|inspect|recover}"), 2)[1])())

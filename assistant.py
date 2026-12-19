@@ -33,11 +33,20 @@ from pathlib import Path
 
 from robocorp.tasks import task
 
+try:  # optional at import time so headless runs and tests need no UI stack
+    from RPA.Assistant.types import Size
+except ImportError:  # pragma: no cover
+    from enum import Enum
+
+    class Size(Enum):
+        Small, Medium, Large = "small", "medium", "large"
+
 ROOT = Path(__file__).resolve().parent
 PIPELINE = ROOT / "scripts" / "run_pipeline.sh"
 STATE_DIR = Path(os.getenv("FRB_STATE_DIR") or ROOT / ".fetch-repos").resolve()
 ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 STAGES = [("seed", "Seed"), ("producer", "Produce"), ("consumers", "Consume"), ("reporter", "Reconcile")]
+JATT_STAGE = ("jatt", "JATT capsule")
 GREEN, RED, AMBER, ORANGE, BLUE, GREY = "#0aac23", "#dc3c3d", "#f2a600", "#f18a59", "#257de0", "#9aa0a6"
 VERDICT_UI = {
     "success": ("check_circle", GREEN, "Success", "Every repository was archived and verified."),
@@ -166,9 +175,10 @@ class FetchReposAssistant:
         self.ui = Assistant()
         self.lock = threading.RLock()
         self.state = RunState()
+        self.dialog_open = False  # refresh_dialog() only works once run_dialog() opened a page
         self.form = {"org": os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "",
                      "workers": int(os.getenv("FRB_MAX_WORKERS", "4")),
-                     "require_success": False, "open_dashboard": True}
+                     "require_success": False, "open_dashboard": True, "jatt": False}
 
     # ----------------------------------------------------------------- shared bits
     def _render(self, build) -> None:
@@ -179,21 +189,22 @@ class FetchReposAssistant:
             except Exception:  # noqa: BLE001  (never leave a blank window)
                 self.ui.clear_dialog()
                 self.ui.add_heading("Something went wrong")
-                self.ui.add_text(traceback.format_exc()[-1500:], size="Small")
+                self.ui.add_text(traceback.format_exc()[-1500:], size=Size.Small)
                 self.ui.add_button("Back to start", lambda: self.show_setup())
-            self.ui.refresh_dialog()
+            if self.dialog_open:
+                self.ui.refresh_dialog()
 
-    def _status_line(self, icon: str, color: str, text: str, size: str = "Medium") -> None:
+    def _status_line(self, icon: str, color: str, text: str, size=None) -> None:
         self.ui.open_row()
         self.ui.add_flet_icon(icon, color=color, size=22)
-        self.ui.add_text(text, size=size)
+        self.ui.add_text(text, size=size or Size.Medium)
         self.ui.close_row()
 
     def _tile(self, label: str, value, color: str) -> None:
         self.ui.open_container(padding=10, margin=4, width=128, background_color=f"{color}22")
         self.ui.open_column()
-        self.ui.add_text(str(value), size="Large")
-        self.ui.add_text(label, size="Small")
+        self.ui.add_text(str(value), size=Size.Large)
+        self.ui.add_text(label, size=Size.Small)
         self.ui.close_column()
         self.ui.close_container()
 
@@ -231,16 +242,16 @@ class FetchReposAssistant:
             ui.open_navbar(title="Fetch Repos Bot")
             ui.add_flet_icon("hub", color="white", size=26)
             ui.close_navbar()
-            ui.add_heading("Archive a GitHub organization", size="Large")
+            ui.add_heading("Archive a GitHub organization", size=Size.Large)
             ui.add_text("Workers reserve repositories from one shared queue, so a slow repo never "
                         "blocks the others. Every repo is reconciled before the run counts as done.",
-                        size="Small")
+                        size=Size.Small)
             ui.add_text_input("org", label="Organization or user", placeholder="e.g. robocorp",
                               default=self.form["org"], required=True,
                               validation=lambda v: None if ORG_RE.match(v or "") else
                               "Use a GitHub org/user name (letters, digits, hyphens)")
             cap = max(2, min(16, (os.cpu_count() or 2) * 2))
-            ui.add_text("Parallel workers", size="Small")
+            ui.add_text("Parallel workers", size=Size.Small)
             ui.add_slider("workers", slider_min=1, slider_max=cap, steps=cap - 1,
                           default=min(self.form["workers"], cap), decimals=0,
                           thumb_text="{value} workers")
@@ -248,18 +259,20 @@ class FetchReposAssistant:
                             default=self.form["require_success"])
             ui.add_checkbox("open_dashboard", "Open the dashboard when the run finishes",
                             default=self.form["open_dashboard"])
-            ui.add_heading("Preflight", size="Small")
+            ui.add_checkbox("jatt", "Pack the result into a JATT capsule (Josh's All the Things)",
+                            default=self.form["jatt"])
+            ui.add_heading("Preflight", size=Size.Small)
             for icon, color, text in self.preflight():
-                self._status_line(icon, color, text, size="Small")
+                self._status_line(icon, color, text, size=Size.Small)
             runs = recent_runs()
             if runs:
-                ui.add_heading("Recent runs", size="Small")
+                ui.add_heading("Recent runs", size=Size.Small)
                 for run in runs:
                     icon, color, label, _ = VERDICT_UI.get(run["verdict"],
                                                            ("pending", GREY, "No report", ""))
                     ui.open_row()
                     ui.add_flet_icon(icon, color=color, size=20)
-                    ui.add_text(f"{run['run_id']} · {label} · {run['when']}", size="Small")
+                    ui.add_text(f"{run['run_id']} · {label} · {run['when']}", size=Size.Small)
                     if (run["dir"] / "dashboard.html").exists():
                         ui.add_button("Dashboard", lambda d=run["dir"]: _open(d / "dashboard.html"))
                     ui.close_row()
@@ -279,7 +292,8 @@ class FetchReposAssistant:
             return
         self.form.update(org=org, workers=int(float(form.get("workers") or 4)),
                          require_success=bool(form.get("require_success")),
-                         open_dashboard=bool(form.get("open_dashboard")))
+                         open_dashboard=bool(form.get("open_dashboard")),
+                         jatt=bool(form.get("jatt")))
         self.state = RunState(run_id=f"run-{datetime.utcnow():%Y%m%dT%H%M%SZ}-{org.lower()[:20]}",
                               org=org, workers=self.form["workers"], started=time.time())
         threading.Thread(target=self._run, args=(dict(os.environ),), daemon=True).start()
@@ -311,6 +325,9 @@ class FetchReposAssistant:
             report = state.run_dir / "final" / "report.json"
             if report.exists():
                 state.report = json.loads(report.read_text())
+                if self.form["jatt"] and state.report["complete"] and not state.cancelled:
+                    self._pack_jatt(base_env)
+                    state.report = json.loads(report.read_text())
             else:
                 state.error = f"Pipeline exited {state.proc.returncode} without a report. " \
                               f"See {state.run_dir / 'assistant-pipeline.log'}"
@@ -319,6 +336,23 @@ class FetchReposAssistant:
         self.show_results()
         if state.report and self.form["open_dashboard"]:
             _open(state.run_dir / "dashboard.html")
+
+    def _pack_jatt(self, base_env: dict) -> None:
+        """Run the JATT task for this (reconciled) run in its own RCC process."""
+        state = self.state
+        state.stage, state.stage_detail = "jatt", "building capsule with JAT (first run builds JAT's environment)…"
+        self.show_running()
+        rcc = _rcc()
+        log = open(state.run_dir / "logs" / "console" / "jatt.log", "w")
+        proc = subprocess.Popen([rcc, "run", "-r", str(ROOT / "robot.yaml"), "-t", "JATT", "--silent"],
+                                cwd=ROOT, env=self._pipeline_env(base_env), stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        state.proc = proc
+        while proc.poll() is None:
+            self.show_running()
+            time.sleep(1.0)
+        if proc.returncode != 0:
+            state.error = f"JATT failed (rc={proc.returncode}); see {state.run_dir / 'logs/console/jatt.log'}"
 
     def cancel(self) -> None:
         proc = self.state.proc
@@ -352,20 +386,21 @@ class FetchReposAssistant:
             ui.open_navbar(title=f"Fetch Repos Bot · {s.org}")
             ui.add_flet_icon("sync", color="white", size=26)
             ui.close_navbar()
-            ui.add_heading(f"Archiving {s.org}", size="Large")
-            ui.add_text(f"Run {s.run_id} · {_duration(time.time() - s.started)} elapsed", size="Small")
-            order = [k for k, _ in STAGES]
+            ui.add_heading(f"Archiving {s.org}", size=Size.Large)
+            ui.add_text(f"Run {s.run_id} · {_duration(time.time() - s.started)} elapsed", size=Size.Small)
+            stages = STAGES + ([JATT_STAGE] if self.form.get("jatt") else [])
+            order = [k for k, _ in stages]
             current = s.stage if s.stage in order else ("reporter" if s.stage == "done" else "seed")
             ui.open_row()
-            for key, label in STAGES:
+            for key, label in stages:
                 idx, cur = order.index(key), order.index(current)
-                done = idx < cur or s.stage == "done"
+                done = idx < cur or (s.stage == "done" and key != "jatt")
                 icon, color = (("check_circle", GREEN) if done else
                                ("hourglass_top", BLUE) if idx == cur else ("radio_button_unchecked", GREY))
                 ui.open_container(padding=6, margin=2)
                 ui.open_row()
                 ui.add_flet_icon(icon, color=color, size=20)
-                ui.add_text(label, size="Small")
+                ui.add_text(label, size=Size.Small)
                 ui.close_row()
                 ui.close_container()
             ui.close_row()
@@ -382,16 +417,16 @@ class FetchReposAssistant:
             self._tile("Failed", st.get("failed", "—"), RED)
             ui.close_row()
             if s.activity:
-                ui.add_heading("Workers", size="Small")
+                ui.add_heading("Workers", size=Size.Small)
                 for worker, what, age in s.activity:
                     busy = age is not None
                     self._status_line("hourglass_top" if busy else "pending", BLUE if busy else GREY,
                                       f"{worker}: {what}" + (f" ({_duration(age)})" if busy else ""),
-                                      size="Small")
+                                      size=Size.Small)
             elif s.stage in {"seed", "producer"}:
-                ui.add_text("Listing repositories and recording the expected set…", size="Small")
+                ui.add_text("Listing repositories and recording the expected set…", size=Size.Small)
             if s.stage_detail:
-                ui.add_text(s.stage_detail, size="Small")
+                ui.add_text(s.stage_detail, size=Size.Small)
             ui.open_row()
             ui.add_button("Cancel run", lambda: threading.Thread(target=self.cancel, daemon=True).start())
             if (s.run_dir / "logs").exists():
@@ -425,8 +460,8 @@ class FetchReposAssistant:
             ui.add_flet_icon("inventory_2", color="white", size=26)
             ui.close_navbar()
             if s.error and not s.report:
-                self._status_line("error", RED, "The run did not produce a report", size="Large")
-                ui.add_text(s.error, size="Small")
+                self._status_line("error", RED, "The run did not produce a report", size=Size.Large)
+                ui.add_text(s.error, size=Size.Small)
             else:
                 r = s.report
                 icon, color, title, blurb = VERDICT_UI[r["verdict"]]
@@ -434,8 +469,8 @@ class FetchReposAssistant:
                 ui.open_row()
                 ui.add_flet_icon(icon, color=color, size=48)
                 ui.open_column()
-                ui.add_heading(title, size="Large")
-                ui.add_text(blurb + (" (cancelled)" if s.cancelled else ""), size="Small")
+                ui.add_heading(title, size=Size.Large)
+                ui.add_text(blurb + (" (cancelled)" if s.cancelled else ""), size=Size.Small)
                 ui.close_column()
                 ui.close_row()
                 ui.close_container()
@@ -452,17 +487,24 @@ class FetchReposAssistant:
                 self._tile("Workers", len(r.get("workers", [])), BLUE)
                 self._tile("Archive", f"{(r.get('final_archive') or {}).get('repositories', 0)} repos", BLUE)
                 ui.close_row()
+                if r.get("jatt"):
+                    self._status_line("luggage", BLUE, f"JATT capsule: {r['jatt']['repositories']} repos · "
+                                      f"sha256 {r['jatt']['sha256'][:16]}…", size=Size.Small)
+                elif s.error:
+                    self._status_line("warning_amber", AMBER, s.error, size=Size.Small)
                 problems = [i for i in r["identities"] if i["status"] not in {"succeeded"}][:6]
                 if problems:
-                    ui.add_heading("Needs attention", size="Small")
+                    ui.add_heading("Needs attention", size=Size.Small)
                     for p in problems:
                         self._status_line("error" if p["status"] in {"failed", "missing", "unexpected"}
                                           else "warning_amber", RED if p["status"] == "failed" else AMBER,
                                           f"{p['repo_key']}: {p['status']} {p.get('reason') or ''}",
-                                          size="Small")
+                                          size=Size.Small)
                 ui.open_row()
                 ui.add_button("Open dashboard", lambda: _open(s.run_dir / "dashboard.html"))
                 ui.add_button("Open archive folder", lambda: _open(s.run_dir / "final"))
+                if r.get("jatt"):
+                    ui.add_button("Open JATT capsule", lambda: _open(s.run_dir / "final" / "jatt"))
                 if r["verdict"] == "incomplete":
                     ui.add_button("Recover + resume",
                                   lambda: threading.Thread(target=self.recover_and_resume, daemon=True).start())
@@ -476,6 +518,7 @@ class FetchReposAssistant:
 
     def run(self) -> None:
         self.show_setup()
+        self.dialog_open = True
         self.ui.run_dialog(title="Fetch Repos Bot", width=720, height=860, timeout=24 * 3600,
                            theme="SYSTEM")
         self.cancel()  # closing the window stops a running pipeline

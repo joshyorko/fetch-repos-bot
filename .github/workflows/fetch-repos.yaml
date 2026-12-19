@@ -1,0 +1,103 @@
+name: Fetch Repos (shared-queue workers)
+
+# One job runs the whole ladder: Seed -> Producer -> N concurrent Consumers that
+# reserve from one shared SQLite queue -> Reporter. There is deliberately no
+# job matrix: copying a SQLite DB into separate runner pods would create
+# independent queues. Distributed workers need a qualified shared queue service
+# (Redis/DocumentDB, see README) *and* storage every worker can reach for
+# artifacts and logs; neither is provided here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      org_name:
+        description: GitHub organization or user to archive
+        required: true
+        default: joshyorko
+      max_workers:
+        description: Upper bound on concurrent consumers (actual = min(max, pending))
+        default: "4"
+      runner:
+        description: Runner label (the ARC pod also runs a single job)
+        type: choice
+        default: ubuntu-latest
+        options: [ubuntu-latest, fetch-repos-bot-runner-k8s]
+      require_success:
+        description: Fail the job when any repository failed (default fails only when incomplete)
+        type: boolean
+        default: false
+      jatt:
+        description: Also pack the run into a Josh's All the Things capsule
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RCC_VERSION: v18.20.2
+  RCC_SHA256: 93d9d5db8a389b3bf98038c532d2445bffe3c283cd7b3ef6b9483574d964c72d
+
+jobs:
+  fetch:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      FRB_ORG: ${{ inputs.org_name }}
+      FRB_MAX_WORKERS: ${{ inputs.max_workers }}
+      FRB_REQUIRE_SUCCESS: ${{ inputs.require_success && '1' || '0' }}
+      FRB_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      FRB_STATE_DIR: ${{ github.workspace }}/../fetch-repos-state
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RCC ${{ env.RCC_VERSION }} (checksum-verified)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/rcc" "https://github.com/joshyorko/rcc/releases/download/${RCC_VERSION}/rcc-linux64"
+          echo "${RCC_SHA256}  $RUNNER_TEMP/bin/rcc" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/rcc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          rcc config identity -t
+
+      - name: Run pipeline
+        id: pipeline
+        run: scripts/run_pipeline.sh
+
+      - name: Pack JATT capsule
+        if: inputs.jatt && steps.pipeline.outcome == 'success'
+        run: rcc run -r robot.yaml -t JATT --silent
+
+      - name: Summary
+        if: always()
+        run: |
+          RUN_DIR="$FRB_STATE_DIR/runs/$FRB_RUN_ID"
+          {
+            echo "## Fetch Repos: \`$FRB_ORG\` (run \`$FRB_RUN_ID\`)"
+            if [ -f "$RUN_DIR/final/report.json" ]; then
+              jq -r '"**Verdict:** \(.verdict) (complete=\(.complete), success=\(.success))",
+                     "",
+                     "| expected | succeeded | failed | rejected | unfinished | missing | duplicates | workers |",
+                     "|---|---|---|---|---|---|---|---|",
+                     "| \(.counts.expected) | \(.counts.succeeded) | \(.counts.failed) | \(.counts.rejected) | \(.counts.unfinished) | \(.counts.missing) | \(.counts.duplicates) | \(.workers|length) |"' \
+                "$RUN_DIR/final/report.json"
+            else
+              echo "No report was produced; see the run-logs artifact."
+            fi
+            echo; echo '```'; cat "$RUN_DIR/stages.log" 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload run (dashboard, report, final archive, logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-repos-${{ env.FRB_RUN_ID }}
+          path: |
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/dashboard.html
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/manifest.json
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/stages.log
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/final/
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/artifacts/
+            ${{ env.FRB_STATE_DIR }}/runs/${{ env.FRB_RUN_ID }}/logs/
+          retention-days: 7

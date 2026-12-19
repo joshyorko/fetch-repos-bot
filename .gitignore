@@ -20,3 +20,4 @@ output
 devdata/work_items.db*
 devdata/work_item_files/
 output/
+.fetch-repos/
