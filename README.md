@@ -204,18 +204,26 @@ fast with an explanation until the pins line up.
 
 ## Assistant
 
-`rcc run -t AssistantOrg` opens an RPA.Assistant (flet) window:
+`rcc run -t AssistantOrg` opens a Material 3 app built directly on
+[flet](https://flet.dev) 0.82, with all backend logic in `fetchbot/control.py`:
 
-1. **Setup:** org, worker slider, options, preflight (RCC version, token, state dir), recent runs.
-2. **Running:** stage stepper, queue progress bar and tiles, what every worker is cloning right now, cancel.
-3. **Results:** verdict, accounting tiles, items needing attention, open dashboard or archive, *Recover + resume* for incomplete runs.
+1. **Setup:** org field with Enter-to-start, a worker slider, options (fail on any
+   failure, JATT capsule), preflight chips (RCC version, token, state dir) and
+   recent runs with dashboard links.
+2. **Live run:** Seed → Plan → Clone → Reconcile stepper, a progress bar, queue
+   tiles, one card per worker showing what it is cloning right now, an activity
+   feed, and a Cancel button that stops every process in the run.
+3. **Results:** a verdict hero, accounting tiles, a needs-attention list, archived
+   repositories with commit and size, and buttons for the dashboard, the archive
+   and *Recover + resume* when a run is incomplete.
 
-The flet desktop client on Linux needs the system library `libmpv.so.2`. When it
-is missing (or there is no `DISPLAY`/`WAYLAND_DISPLAY`), the Assistant opens the same
-UI in your browser at `http://127.0.0.1:8550` instead of failing. Force either mode
-with `FRB_ASSISTANT_VIEW=web|desktop`. In browser mode
-`flet-web` and a compatible FastAPI are pinned so nothing installs at runtime.
-`ASSISTANT_HEADLESS=1` (or `CI=true`) runs the pipeline without a window.
+The window uses `flet-desktop-light`, which needs only GTK3, not `libmpv.so.2`
+(the full flet client failed on hosts without it). Without a display it serves
+the same UI in your browser on `127.0.0.1` and a free port. Force a mode with
+`FRB_ASSISTANT_VIEW=web|desktop`. `ASSISTANT_HEADLESS=1` (or `CI=true`) runs the
+pipeline with no UI. `conda.yaml` pins the Linux client; macOS and Windows hosts
+would use `flet-desktop==0.82.2` instead, because RCC layers accept no
+environment markers.
 
 ## Layout
 
@@ -227,7 +235,7 @@ fetchbot/artifacts.py    deterministic archives, digests, verification
 fetchbot/launch.py       per-launch Robocorp log dirs
 fetchbot/seed.py, queues.py, github.py, faults.py, jatt.py
 dashboard/               report -> self-contained HTML dashboard
-assistant.py             RPA.Assistant UI
+assistant.py             flet UI (fetchbot/control.py drives runs)
 scripts/run_pipeline.sh  the orchestrator (local, CI, Assistant)
 scripts/acceptance.sh, scripts/make_fixtures.sh, tests/
 ```

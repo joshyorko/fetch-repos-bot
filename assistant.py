@@ -1,61 +1,47 @@
-"""Fetch Repos Bot Assistant: a guided launcher + live monitor (RPA.Assistant on flet).
+"""Fetch Repos Bot Assistant: a flet (Material 3) launcher and live run monitor.
 
-Screens
-  1. Setup     org, worker count, options, preflight checks, recent runs
-  2. Running   stage stepper, live queue progress, per-worker activity, cancel
-  3. Results   verdict, accounting tiles, top failures, open dashboard / archive,
-               recover + resume when a run is incomplete
+    rcc run -t AssistantOrg
 
-The pipeline itself is scripts/run_pipeline.sh (the same path CI uses); the UI
-never touches business records. It only reads queue counts from the run's
-SQLite DB through the SDK and the per-attempt log headers.
+Screens: Setup (org, workers, options, preflight, recent runs) -> Live run (stage
+stepper, progress, queue tiles, one card per worker, activity feed, cancel) ->
+Results (verdict, accounting, needs-attention list, dashboard / archive / JATT,
+recover + resume). The backend is fetchbot.control, which drives
+scripts/run_pipeline.sh exactly like CI and only *reads* queue state.
 
-Headless: ASSISTANT_HEADLESS=1 (or CI=true) runs the pipeline for FRB_ORG /
-FRB_INPUT_FILE without a window. Linux sessions without DISPLAY open in the
-browser (flet web mode; flet-web and FastAPI are pinned in conda.yaml).
+Window: the flet desktop client (flet-desktop-light, GTK only). Without a display
+it serves the same UI in your browser on 127.0.0.1 and a free port.
+FRB_ASSISTANT_VIEW=web|desktop overrides; ASSISTANT_HEADLESS=1 (or CI=true) runs
+the pipeline with no UI at all.
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 import os
-import re
-import shutil
-import signal
 import subprocess
 import sys
 import threading
-import time
-import traceback
 import webbrowser
-from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 from robocorp.tasks import task
 
-try:  # optional at import time so headless runs and tests need no UI stack
-    from RPA.Assistant.types import Size
-except ImportError:  # pragma: no cover
-    from enum import Enum
-
-    class Size(Enum):
-        Small, Medium, Large = "small", "medium", "large"
+from fetchbot import control
 
 ROOT = Path(__file__).resolve().parent
-PIPELINE = ROOT / "scripts" / "run_pipeline.sh"
-STATE_DIR = Path(os.getenv("FRB_STATE_DIR") or ROOT / ".fetch-repos").resolve()
-ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-STAGES = [("seed", "Seed"), ("producer", "Produce"), ("consumers", "Consume"), ("reporter", "Reconcile")]
-JATT_STAGE = ("jatt", "JATT capsule")
-GREEN, RED, AMBER, ORANGE, BLUE, GREY = "#0aac23", "#dc3c3d", "#f2a600", "#f18a59", "#257de0", "#9aa0a6"
-VERDICT_UI = {
-    "success": ("check_circle", GREEN, "Success", "Every repository was archived and verified."),
-    "completed_with_failures": ("warning_amber", ORANGE, "Completed with failures",
-                                "Every repository is accounted for; some failed or were rejected."),
-    "incomplete": ("report_problem", RED, "Incomplete",
-                   "Some work is unaccounted for (interrupted or cancelled)."),
+GREEN, RED, AMBER, ORANGE, BLUE, GREY = "#16a34a", "#dc2626", "#d97706", "#ea580c", "#2563eb", "#64748b"
+VERDICT = {
+    "success": ("CHECK_CIRCLE", GREEN, "All repositories archived",
+                "Every expected repository was cloned, archived and its digest verified."),
+    "completed_with_failures": ("WARNING_AMBER", ORANGE, "Finished with failures",
+                                "Every repository is accounted for, but some failed or were rejected."),
+    "incomplete": ("REPORT_PROBLEM", RED, "Run incomplete",
+                   "Some work is unaccounted for. Recover and resume before relying on this run."),
 }
+STEPS = [("seed", "Seed"), ("producer", "Plan"), ("consumers", "Clone"), ("reporter", "Reconcile")]
+
+
+# --------------------------------------------------------------------------- window choice
 
 
 def _headless() -> bool:
@@ -64,32 +50,35 @@ def _headless() -> bool:
 
 
 def choose_view() -> str | None:
-    """Pick flet's presentation before opening the window.
-
-    The flet desktop client on Linux is a native binary that dynamically links
-    libmpv.so.2 (and a GTK stack). Hosts without it (e.g. immutable/minimal
-    desktops) fail with "Flet app failed to start within 30 seconds". In that
-    case serve the same UI in the browser (flet web mode; flet-web + FastAPI are
-    pinned in conda.yaml). FRB_ASSISTANT_VIEW=web|desktop overrides detection.
-    Returns a human-readable reason when falling back, else None.
-    """
+    """Return a reason to use browser mode, or None for the desktop window."""
     choice = os.getenv("FRB_ASSISTANT_VIEW", "auto").lower()
-    if choice == "web":
-        os.environ["FLET_FORCE_WEB_SERVER"] = "1"
-        return "FRB_ASSISTANT_VIEW=web"
-    if choice == "desktop" or os.name == "nt" or sys.platform == "darwin":
+    if choice in {"web", "desktop"}:
+        return "FRB_ASSISTANT_VIEW=web" if choice == "web" else None
+    if os.name == "nt" or sys.platform == "darwin":
         return None
-    import ctypes.util
+    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        return "no DISPLAY/WAYLAND_DISPLAY"
+    return None
 
-    reason = None
-    lib = ctypes.util.find_library("mpv") or ""
-    if ".so.2" not in lib:
-        reason = f"desktop client needs libmpv.so.2 (found: {lib or 'none'})"
-    elif not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
-        reason = "no DISPLAY/WAYLAND_DISPLAY"
-    if reason:
-        os.environ["FLET_FORCE_WEB_SERVER"] = "1"
-    return reason
+
+def web_endpoint(preferred: int = 8550) -> tuple[str, int]:
+    """Loopback only (flet defaults to 0.0.0.0) on a free port; FLET_SERVER_* win."""
+    host = os.environ.setdefault("FLET_SERVER_IP", "127.0.0.1")
+    if os.getenv("FLET_SERVER_PORT"):
+        return host, int(os.environ["FLET_SERVER_PORT"])
+    import socket
+
+    port = preferred
+    for candidate in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind((host, candidate))
+            except OSError:
+                continue
+            port = probe.getsockname()[1]
+            break
+    os.environ["FLET_SERVER_PORT"] = str(port)
+    return host, port
 
 
 def _open(path: Path) -> None:
@@ -97,516 +86,381 @@ def _open(path: Path) -> None:
         webbrowser.open(path.resolve().as_uri())
 
 
-def _duration(seconds: float) -> str:
-    seconds = int(seconds)
-    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+def _dur(seconds: float) -> str:
+    s = int(seconds or 0)
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
-def _rcc() -> str | None:
-    return os.getenv("RCC") or shutil.which("rcc")
+# --------------------------------------------------------------------------- UI
 
 
-def recent_runs(limit: int = 5) -> list[dict]:
-    runs = []
-    root = STATE_DIR / "runs"
-    if not root.exists():
-        return runs
-    for run in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
-        report = run / "final" / "report.json"
-        verdict = None
-        if report.exists():
-            try:
-                verdict = json.loads(report.read_text()).get("verdict")
-            except ValueError:
-                verdict = None
-        runs.append({"run_id": run.name, "verdict": verdict, "dir": run,
-                     "when": datetime.fromtimestamp(run.stat().st_mtime).strftime("%b %d %H:%M")})
-    return runs
+def build(page):  # noqa: C901  (one factory per screen keeps the flow readable)
+    import flet as ft
 
+    ctl = control.Controller()
+    I = ft.Icons  # noqa: E741
 
-@dataclass
-class RunState:
-    run_id: str = ""
-    org: str = ""
-    workers: int = 4
-    started: float = 0.0
-    stage: str = "idle"
-    stage_detail: str = ""
-    stats: dict = field(default_factory=dict)
-    activity: list = field(default_factory=list)
-    report: dict | None = None
-    error: str | None = None
-    cancelled: bool = False
-    proc: subprocess.Popen | None = None
+    page.title = "Fetch Repos Bot"
+    page.theme = ft.Theme(color_scheme_seed=BLUE, use_material3=True)
+    page.dark_theme = ft.Theme(color_scheme_seed=BLUE, use_material3=True)
+    page.theme_mode = ft.ThemeMode.SYSTEM
+    page.padding = 0
+    page.scroll = ft.ScrollMode.AUTO
+    page.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
 
-    @property
-    def run_dir(self) -> Path:
-        return STATE_DIR / "runs" / self.run_id
+    def tint(color, a=0.12):
+        return ft.Colors.with_opacity(a, color)
 
+    def card(content, padding=20, bg=None, border=None):
+        return ft.Container(content=content, padding=padding, border_radius=ft.BorderRadius.all(16),
+                            bgcolor=bg or ft.Colors.SURFACE,
+                            border=border or ft.Border.all(1, ft.Colors.OUTLINE_VARIANT))
 
-class Monitor:
-    """Read-only view of a running pipeline (queue counts + worker activity)."""
+    def muted(text, size=13):
+        return ft.Text(text, size=size, color=ft.Colors.ON_SURFACE_VARIANT)
 
-    def __init__(self, state: RunState):
-        self.state = state
-        self._adapter = None
+    def section(title, icon=None):
+        return ft.Row(([ft.Icon(icon, size=18, color=ft.Colors.PRIMARY)] if icon else [])
+                      + [ft.Text(title, size=15, weight=ft.FontWeight.W_600)], spacing=8)
 
-    def _queue(self):
-        db = self.state.run_dir / "workitems.db"
-        if self._adapter is None and db.exists():
-            from actions.work_items import SQLiteAdapter
-            from fetchbot.config import load  # noqa: F401  (import check only)
+    def pill(text, icon, color):
+        return ft.Container(
+            content=ft.Row([ft.Icon(icon, size=14, color=color),
+                            ft.Text(text, size=12, color=color, weight=ft.FontWeight.W_500)],
+                           spacing=6, tight=True),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+            border_radius=ft.BorderRadius.all(999), bgcolor=tint(color))
 
-            base = "fetch_repos_" + re.sub(r"[^A-Za-z0-9_]", "_", self.state.run_id)
-            self._adapter = (SQLiteAdapter(db_path=str(db), queue_name=f"{base}_repos",
-                                           output_queue_name=f"{base}_results",
-                                           files_dir=str(self.state.run_dir / "work_item_files")),
-                             f"{base}_repos")
-        return self._adapter
+    def stat(label, value, icon, color, sub=None):
+        return ft.Container(
+            col={"xs": 6, "md": 3},
+            content=card(ft.Row([
+                ft.Container(ft.Icon(icon, color=color, size=22), width=44, height=44,
+                             border_radius=ft.BorderRadius.all(12), bgcolor=tint(color),
+                             alignment=ft.Alignment.CENTER),
+                ft.Column([ft.Text(str(value), size=26, weight=ft.FontWeight.W_700),
+                           muted(label if not sub else f"{label} · {sub}", 12)], spacing=0, tight=True),
+            ], spacing=14), padding=16))
 
-    def poll(self) -> None:
-        stages = self.state.run_dir / "stages.log"
-        if stages.exists():
-            lines = stages.read_text().strip().splitlines()
-            if lines:
-                _, _, text = lines[-1].partition(" ")
-                self.state.stage, _, self.state.stage_detail = text.partition(" ")
-        try:
-            queue = self._queue()
-            if queue:
-                adapter, name = queue
-                self.state.stats = adapter.get_queue_stats(name)
-        except Exception:  # noqa: BLE001  (DB busy/locked: keep last value)
-            pass
-        activity = []
-        for worker in sorted((self.state.run_dir / "logs").glob("worker-*")):
-            logs = sorted(worker.glob("launch-*/items/*.log"), key=lambda p: p.stat().st_mtime)
-            if not logs:
-                activity.append((worker.name, "starting…", None))
-                continue
-            latest = logs[-1]
-            try:
-                with open(latest, encoding="utf-8") as fh:
-                    header = json.loads(fh.readline())
-                    finished = any("finished status=" in line for line in fh)
-            except (OSError, ValueError):
-                continue
-            label = header.get("repo_key") or "?"
-            age = time.time() - latest.stat().st_mtime
-            activity.append((worker.name, label if not finished else f"idle after {label}",
-                             None if finished else age))
-        self.state.activity = activity
+    root = ft.Column(spacing=20, width=1080)
+    header_chips = ft.Row(spacing=8, wrap=True)
+    header = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=24, vertical=16), bgcolor=ft.Colors.SURFACE,
+        border=ft.Border.only(bottom=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
+        content=ft.Row([
+            ft.Row([
+                ft.Container(ft.Icon(I.HUB, color=ft.Colors.ON_PRIMARY, size=22), width=40, height=40,
+                             border_radius=ft.BorderRadius.all(12), bgcolor=ft.Colors.PRIMARY,
+                             alignment=ft.Alignment.CENTER),
+                ft.Column([ft.Text("Fetch Repos Bot", size=18, weight=ft.FontWeight.W_700),
+                           muted("Shared-queue RCC workers · reconciled archives", 12)], spacing=0),
+            ], spacing=12),
+            header_chips,
+        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+    page.add(header, ft.Container(content=ft.Row([root], alignment=ft.MainAxisAlignment.CENTER),
+                                  padding=ft.Padding.symmetric(horizontal=24, vertical=24)))
 
+    def show(*controls):
+        root.controls = list(controls)
+        page.update()
 
-class FetchReposAssistant:
-    def __init__(self):
-        from RPA.Assistant import Assistant
-
-        self.ui = Assistant()
-        self.lock = threading.RLock()
-        self.state = RunState()
-        self.dialog_open = False  # refresh_dialog() only works once run_dialog() opened a page
-        self.busy = threading.Lock()  # serializes recover/resume
-        self.form = {"org": os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "",
-                     "workers": int(os.getenv("FRB_MAX_WORKERS", "4")),
-                     "require_success": False, "open_dashboard": True, "jatt": False}
-
-    # ----------------------------------------------------------------- shared bits
-    def _render(self, build) -> None:
-        with self.lock:
-            try:
-                self.ui.clear_dialog()
-                build()
-            except Exception:  # noqa: BLE001  (never leave a blank window)
-                self.ui.clear_dialog()
-                self.ui.add_heading("Something went wrong")
-                self.ui.add_text(traceback.format_exc()[-1500:], size=Size.Small)
-                self.ui.add_button("Back to start", lambda: self.show_setup())
-            if self.dialog_open:
-                self.ui.refresh_dialog()
-
-    def _status_line(self, icon: str, color: str, text: str, size=None) -> None:
-        self.ui.open_row()
-        self.ui.add_flet_icon(icon, color=color, size=22)
-        self.ui.add_text(text, size=size or Size.Medium)
-        self.ui.close_row()
-
-    def _tile(self, label: str, value, color: str) -> None:
-        self.ui.open_container(padding=10, margin=4, width=128, background_color=f"{color}22")
-        self.ui.open_column()
-        self.ui.add_text(str(value), size=Size.Large)
-        self.ui.add_text(label, size=Size.Small)
-        self.ui.close_column()
-        self.ui.close_container()
-
-    # ----------------------------------------------------------------- setup
-    def preflight(self) -> list[tuple[str, str, str]]:
-        checks = []
-        rcc = _rcc()
-        if rcc:
-            try:
-                version = subprocess.run([rcc, "version"], capture_output=True, text=True,
-                                         timeout=20).stdout.strip()
-            except (OSError, subprocess.TimeoutExpired):
-                version = "unknown"
-            m = re.match(r"v(\d+)\.(\d+)\.(\d+)", version)
-            ok = bool(m) and tuple(map(int, m.groups())) >= (18, 20, 1)
-            checks.append(("check_circle" if ok else "warning_amber", GREEN if ok else AMBER,
-                           f"RCC {version}" + ("" if ok else " (need ≥ v18.20.1)")))
-        else:
-            checks.append(("error", RED, "rcc not found on PATH"))
-        token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
-        checks.append(("key", GREEN, "GitHub token found (private repos + higher rate limit)")
-                      if token else ("key_off", AMBER, "No GITHUB_TOKEN: public repos only, 60 API calls/hour"))
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            checks.append(("storage", GREEN, f"State dir {STATE_DIR}"))
-        except OSError as exc:
-            checks.append(("error", RED, f"State dir not writable: {exc}"))
-        cpus = os.cpu_count() or 2
-        checks.append(("speed", BLUE, f"{cpus} CPUs · workers clone concurrently from one shared queue"))
+    def refresh_preflight():
+        checks = control.preflight()
+        icons = {"ok": (I.CHECK_CIRCLE, GREEN), "warn": (I.WARNING_AMBER, AMBER), "error": (I.ERROR, RED)}
+        header_chips.controls = [pill(c["label"], *icons[c["level"]]) for c in checks]
         return checks
 
-    def show_setup(self) -> None:
-        def build():
-            ui = self.ui
-            ui.open_navbar(title="Fetch Repos Bot")
-            ui.add_flet_icon("hub", color="white", size=26)
-            ui.close_navbar()
-            ui.add_heading("Archive a GitHub organization", size=Size.Large)
-            ui.add_text("Workers reserve repositories from one shared queue, so a slow repo never "
-                        "blocks the others. Every repo is reconciled before the run counts as done.",
-                        size=Size.Small)
-            ui.add_text_input("org", label="Organization or user", placeholder="e.g. robocorp",
-                              default=self.form["org"], required=True,
-                              validation=lambda v: None if ORG_RE.match(v or "") else
-                              "Use a GitHub org/user name (letters, digits, hyphens)")
-            cap = max(2, min(16, (os.cpu_count() or 2) * 2))
-            ui.add_text("Parallel workers", size=Size.Small)
-            ui.add_slider("workers", slider_min=1, slider_max=cap, steps=cap - 1,
-                          default=min(self.form["workers"], cap), decimals=0,
-                          thumb_text="{value} workers")
-            ui.add_checkbox("require_success", "Treat any failed repository as a failed run",
-                            default=self.form["require_success"])
-            ui.add_checkbox("open_dashboard", "Open the dashboard when the run finishes",
-                            default=self.form["open_dashboard"])
-            ui.add_checkbox("jatt", "Pack the result into a JATT capsule (Josh's All the Things)",
-                            default=self.form["jatt"])
-            ui.add_heading("Preflight", size=Size.Small)
-            for icon, color, text in self.preflight():
-                self._status_line(icon, color, text, size=Size.Small)
-            runs = recent_runs()
-            if runs:
-                ui.add_heading("Recent runs", size=Size.Small)
-                for run in runs:
-                    icon, color, label, _ = VERDICT_UI.get(run["verdict"],
-                                                           ("pending", GREY, "No report", ""))
-                    ui.open_row()
-                    ui.add_flet_icon(icon, color=color, size=20)
-                    ui.add_text(f"{run['run_id']} · {label} · {run['when']}", size=Size.Small)
-                    if (run["dir"] / "dashboard.html").exists():
-                        ui.add_button("Dashboard", lambda d=run["dir"]: _open(d / "dashboard.html"))
-                    ui.close_row()
-            ui.open_row()
-            ui.add_next_ui_button("Start run", self.start)
-            ui.add_button("Close", self.close)
-            ui.close_row()
+    # ------------------------------------------------------------- setup
+    form = {"org": os.getenv("FRB_ORG") or os.getenv("ORG_NAME") or "",
+            "workers": int(os.getenv("FRB_MAX_WORKERS", "4")), "require_success": False, "jatt": False}
 
-        self._render(build)
+    def setup_view():
+        live.clear()
+        checks = refresh_preflight()
+        blocked = any(c["level"] == "error" for c in checks)
+        cap = max(2, min(16, (os.cpu_count() or 2) * 2))
+        org = ft.TextField(label="GitHub organization or user", hint_text="e.g. robocorp",
+                           value=form["org"], prefix_icon=I.CORPORATE_FARE, autofocus=True,
+                           border_radius=12, expand=True, text_size=16)
+        workers_label = ft.Text(f"{min(form['workers'], cap)} workers", weight=ft.FontWeight.W_600)
+        slider = ft.Slider(min=1, max=cap, divisions=cap - 1, value=min(form["workers"], cap),
+                           label="{value}", expand=True)
 
-    # ----------------------------------------------------------------- running
-    def start(self, form: dict) -> None:
-        org = (form.get("org") or "").strip()
-        if not ORG_RE.match(org):
-            self.form["org"] = org
-            self.show_setup()
-            return
-        self.form.update(org=org, workers=int(float(form.get("workers") or 4)),
-                         require_success=bool(form.get("require_success")),
-                         open_dashboard=bool(form.get("open_dashboard")),
-                         jatt=bool(form.get("jatt")))
-        self.state = RunState(run_id=f"run-{datetime.utcnow():%Y%m%dT%H%M%SZ}-{org.lower()[:20]}",
-                              org=org, workers=self.form["workers"], started=time.time())
-        threading.Thread(target=self._run, args=(dict(os.environ),), daemon=True).start()
-        self.show_running()
+        def on_slide(e):
+            workers_label.value = f"{int(e.control.value)} workers"
+            page.update()
 
-    def _pipeline_env(self, base: dict) -> dict:
-        env = {k: v for k, v in base.items()
-               if not k.startswith(("RC_WORKITEM_", "FRB_INPUT_FILE"))}
-        env.update(FRB_RUN_ID=self.state.run_id, FRB_STATE_DIR=str(STATE_DIR), FRB_ORG=self.state.org,
-                   FRB_MAX_WORKERS=str(self.state.workers),
-                   FRB_REQUIRE_SUCCESS="1" if self.form["require_success"] else "0")
-        return env
+        slider.on_change = on_slide
+        strict = ft.Switch(label="Fail the run if any repository fails", value=form["require_success"])
+        jatt = ft.Switch(label="Pack the result into a JATT capsule (Josh's All the Things)",
+                         value=form["jatt"])
 
-    def _run(self, base_env: dict, resume: bool = False) -> None:
-        state = self.state
-        monitor = Monitor(state)
-        try:
-            state.run_dir.mkdir(parents=True, exist_ok=True)
-            console = open(state.run_dir / "assistant-pipeline.log", "a")
-            state.proc = subprocess.Popen(["bash", str(PIPELINE)], cwd=ROOT, env=self._pipeline_env(base_env),
-                                          stdout=console, stderr=subprocess.STDOUT, start_new_session=True)
-            while state.proc.poll() is None:
-                monitor.poll()
-                self.show_running()
-                time.sleep(1.0)
-            monitor.poll()
-            if state.cancelled:
-                self._reconcile_after_cancel(base_env)
-            report = state.run_dir / "final" / "report.json"
-            if report.exists():
-                state.report = json.loads(report.read_text())
-                if self.form["jatt"] and state.report["complete"] and not state.cancelled:
-                    self._pack_jatt(base_env)
-                    state.report = json.loads(report.read_text())
-            else:
-                state.error = f"Pipeline exited {state.proc.returncode} without a report. " \
-                              f"See {state.run_dir / 'assistant-pipeline.log'}"
-        except Exception:  # noqa: BLE001
-            state.error = traceback.format_exc()[-1200:]
-        self.show_results()
-        if state.report and self.form["open_dashboard"]:
-            _open(state.run_dir / "dashboard.html")
-
-    def _pack_jatt(self, base_env: dict) -> None:
-        """Run the JATT task for this (reconciled) run in its own RCC process."""
-        state = self.state
-        state.stage, state.stage_detail = "jatt", "building capsule with JAT (first run builds JAT's environment)…"
-        self.show_running()
-        rcc = _rcc()
-        log = open(state.run_dir / "logs" / "console" / "jatt.log", "w")
-        proc = subprocess.Popen([rcc, "run", "-r", str(ROOT / "robot.yaml"), "-t", "JATT", "--silent"],
-                                cwd=ROOT, env=self._pipeline_env(base_env), stdout=log,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-        state.proc = proc
-        while proc.poll() is None:
-            self.show_running()
-            time.sleep(1.0)
-        if proc.returncode != 0:
-            state.error = f"JATT failed (rc={proc.returncode}); see {state.run_dir / 'logs/console/jatt.log'}"
-
-    def close(self) -> None:
-        """Close the window. rpaframework-assistant 7.0.0 has no public close keyword;
-        its submit buttons close through the same flet view, without form validation here."""
-        threading.Thread(target=self.cancel, daemon=True).start()
-        client = getattr(self.ui, "_client", None)
-        closer = getattr(getattr(client, "_background_flet", None), "close_flet_view", None)
-        if closer:
-            closer()
-
-    @staticmethod
-    def _group_alive(pgid: int) -> bool:
-        try:
-            os.killpg(pgid, 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
-
-    def cancel(self) -> bool:
-        """Stop the pipeline and *every* process in its group (workers included).
-
-        Returns True only once the whole group is gone, so recovery can never race a
-        live worker."""
-        proc = self.state.proc
-        if not proc:
-            return True
-        pgid = proc.pid  # start_new_session=True: the pipeline leads its own group
-        if proc.poll() is None:
-            self.state.cancelled = True
-            self.state.stage_detail = "cancelling…"
-        for sig, wait_s in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 10.0)):
-            if not self._group_alive(pgid):
-                break
+        def start(_=None):
+            value = (org.value or "").strip()
+            form.update(org=value, workers=int(slider.value), require_success=strict.value, jatt=jatt.value)
             try:
-                os.killpg(pgid, sig)
-            except ProcessLookupError:
-                break
-            deadline = time.time() + wait_s
-            while time.time() < deadline and self._group_alive(pgid):
-                proc.poll()
-                time.sleep(0.2)
-        proc.poll()
-        return not self._group_alive(pgid)
-
-    def _reconcile_after_cancel(self, base_env: dict) -> None:
-        """Run the Reporter anyway so the cancelled run is explicitly accounted for."""
-        rcc = _rcc()
-        if rcc:
-            subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "-t", "Reporter", "--silent"],
-                           cwd=ROOT, env=self._pipeline_env(base_env), capture_output=True, timeout=900)
-
-    def show_running(self) -> None:
-        s = self.state
-
-        def build():
-            ui = self.ui
-            ui.open_navbar(title=f"Fetch Repos Bot · {s.org}")
-            ui.add_flet_icon("sync", color="white", size=26)
-            ui.close_navbar()
-            ui.add_heading(f"Archiving {s.org}", size=Size.Large)
-            ui.add_text(f"Run {s.run_id} · {_duration(time.time() - s.started)} elapsed", size=Size.Small)
-            stages = STAGES + ([JATT_STAGE] if self.form.get("jatt") else [])
-            order = [k for k, _ in stages]
-            current = s.stage if s.stage in order else ("reporter" if s.stage == "done" else "seed")
-            ui.open_row()
-            for key, label in stages:
-                idx, cur = order.index(key), order.index(current)
-                done = idx < cur or (s.stage == "done" and key != "jatt")
-                icon, color = (("check_circle", GREEN) if done else
-                               ("hourglass_top", BLUE) if idx == cur else ("radio_button_unchecked", GREY))
-                ui.open_container(padding=6, margin=2)
-                ui.open_row()
-                ui.add_flet_icon(icon, color=color, size=20)
-                ui.add_text(label, size=Size.Small)
-                ui.close_row()
-                ui.close_container()
-            ui.close_row()
-            st = s.stats or {}
-            total = st.get("total", 0)
-            finished = st.get("done", 0) + st.get("failed", 0)
-            ui.add_loading_bar("progress", width=560, bar_height=14, color=BLUE,
-                               value=(finished / total) if total else None,
-                               tooltip=f"{finished}/{total} repositories")
-            ui.open_row()
-            self._tile("Queued", st.get("pending", "—"), GREY)
-            self._tile("In progress", st.get("in_progress", "—"), BLUE)
-            self._tile("Done", st.get("done", "—"), GREEN)
-            self._tile("Failed", st.get("failed", "—"), RED)
-            ui.close_row()
-            if s.activity:
-                ui.add_heading("Workers", size=Size.Small)
-                for worker, what, age in s.activity:
-                    busy = age is not None
-                    self._status_line("hourglass_top" if busy else "pending", BLUE if busy else GREY,
-                                      f"{worker}: {what}" + (f" ({_duration(age)})" if busy else ""),
-                                      size=Size.Small)
-            elif s.stage in {"seed", "producer"}:
-                ui.add_text("Listing repositories and recording the expected set…", size=Size.Small)
-            if s.stage_detail:
-                ui.add_text(s.stage_detail, size=Size.Small)
-            ui.open_row()
-            ui.add_button("Cancel run", lambda: threading.Thread(target=self.cancel, daemon=True).start())
-            if (s.run_dir / "logs").exists():
-                ui.add_button("Open logs folder", lambda: _open(s.run_dir / "logs"))
-            ui.close_row()
-
-        self._render(build)
-
-    # ----------------------------------------------------------------- results
-    def recover_and_resume(self) -> None:
-        """Return orphaned reservations to the queue, then continue the same run.
-
-        Serialized, and only after the previous pipeline's whole process group is gone;
-        a failed recovery is shown instead of restarting workers."""
-        if not self.busy.acquire(blocking=False):
-            return
-        try:
-            if not self.cancel():
-                self.state.error = "Workers from the previous attempt are still running; not recovering."
-                self.show_results()
+                ctl.start(value, int(slider.value), strict.value, jatt.value)
+            except (ValueError, RuntimeError) as exc:
+                org.error = str(exc)
+                page.update()
                 return
-            base_env = dict(os.environ)
-            env = self._pipeline_env(base_env)
-            env.update(FRB_CONFIRM_WORKERS_STOPPED="1", FRB_ORPHAN_MINUTES="0")
-            rcc = _rcc()
-            if not rcc:
-                self.state.error = "rcc not found on PATH"
-                self.show_results()
-                return
-            rec = subprocess.run([rcc, "run", "-r", str(ROOT / "robot.yaml"), "--dev", "-t",
-                                  "RecoverOrphanedItems", "--silent"], cwd=ROOT, env=env,
-                                 capture_output=True, text=True, timeout=600)
-            if rec.returncode != 0:
-                self.state.error = f"Recovery failed (rc={rec.returncode}): {(rec.stderr or rec.stdout)[-400:]}"
-                self.show_results()
-                return
-        finally:
-            self.busy.release()
-        self.state.report, self.state.error, self.state.cancelled = None, None, False
-        self.state.started = time.time()
-        threading.Thread(target=self._run, args=(base_env, True), daemon=True).start()
-        self.show_running()
+            live_view()
 
-    def show_results(self) -> None:
-        s = self.state
+        org.on_submit = start
+        start_btn = ft.FilledButton("Archive organization", icon=I.ROCKET_LAUNCH, on_click=start,
+                                    disabled=blocked, height=52,
+                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12)))
+        main = card(ft.Column([
+            ft.Text("Archive a GitHub organization", size=24, weight=ft.FontWeight.W_700),
+            muted("Workers reserve repositories from one shared queue, so a slow repository never "
+                  "blocks the rest. Nothing counts as done until every repository is reconciled."),
+            ft.Container(height=4),
+            ft.Row([org, start_btn], spacing=12, vertical_alignment=ft.CrossAxisAlignment.START),
+            ft.Container(height=4),
+            ft.Row([ft.Icon(I.SPEED, size=18, color=ft.Colors.PRIMARY), ft.Text("Parallel workers"),
+                    ft.Container(expand=True), workers_label]),
+            slider,
+            muted(f"Up to {cap} on this machine. A run uses min(workers, repositories) slots.", 12),
+            ft.Divider(height=24),
+            strict, jatt,
+        ], spacing=10), padding=28)
 
-        def build():
-            ui = self.ui
-            ui.open_navbar(title=f"Fetch Repos Bot · {s.org}")
-            ui.add_flet_icon("inventory_2", color="white", size=26)
-            ui.close_navbar()
-            if s.error and not s.report:
-                self._status_line("error", RED, "The run did not produce a report", size=Size.Large)
-                ui.add_text(s.error, size=Size.Small)
+        rows = []
+        for r in control.recent_runs():
+            icon, color, title, _ = VERDICT.get(r["verdict"], ("PENDING", GREY, "No report", ""))
+            c = r["counts"]
+            detail = f"{c.get('succeeded', 0)}/{c.get('expected', 0)} archived" if c else "running or aborted"
+            dash = Path(r["dir"]) / "dashboard.html"
+            rows.append(ft.ListTile(
+                leading=ft.Icon(getattr(I, icon), color=color),
+                title=ft.Text(r["run_id"], size=14, weight=ft.FontWeight.W_500),
+                subtitle=muted(f"{title} · {detail} · {r['when']}", 12),
+                trailing=ft.TextButton("Dashboard", icon=I.DASHBOARD, disabled=not dash.exists(),
+                                       on_click=lambda e, d=dash: _open(d)),
+                content_padding=ft.Padding.symmetric(horizontal=4)))
+        recent = card(ft.Column([section("Recent runs", I.HISTORY)] +
+                                (rows or [muted("No runs yet. Your first run shows up here.")]), spacing=4))
+        problems = [c for c in checks if c["level"] != "ok"]
+        notes = card(ft.Column([section("Before you start", I.INFO_OUTLINE)] + [
+            ft.Row([ft.Icon(I.WARNING_AMBER if c["level"] == "warn" else I.ERROR,
+                            color=AMBER if c["level"] == "warn" else RED, size=18),
+                    ft.Text(f"{c['label']}: {c['detail']}", size=13)]) for c in problems], spacing=8)
+        ) if problems else None
+        show(*[x for x in (main, notes, recent) if x])
+
+    # ------------------------------------------------------------- live run
+    live: dict = {}
+
+    def stepper(stage):
+        order = [k for k, _ in STEPS]
+        stage = "consumers" if stage == "recovering" else stage
+        cur = order.index(stage) if stage in order else (len(order) if stage in {"done", "jatt"} else 0)
+        items = []
+        for i, (_, label) in enumerate(STEPS):
+            if i < cur:
+                dot = ft.Container(ft.Icon(I.CHECK, size=16, color="#ffffff"), width=28, height=28,
+                                   border_radius=ft.BorderRadius.all(14), bgcolor=GREEN,
+                                   alignment=ft.Alignment.CENTER)
+            elif i == cur:
+                dot = ft.Container(ft.ProgressRing(width=16, height=16, stroke_width=2.5, color=BLUE),
+                                   width=28, height=28, border_radius=ft.BorderRadius.all(14),
+                                   bgcolor=tint(BLUE), alignment=ft.Alignment.CENTER)
             else:
-                r = s.report
-                icon, color, title, blurb = VERDICT_UI[r["verdict"]]
-                ui.open_container(padding=14, margin=4, background_color=f"{color}22")
-                ui.open_row()
-                ui.add_flet_icon(icon, color=color, size=48)
-                ui.open_column()
-                ui.add_heading(title, size=Size.Large)
-                ui.add_text(blurb + (" (cancelled)" if s.cancelled else ""), size=Size.Small)
-                ui.close_column()
-                ui.close_row()
-                ui.close_container()
-                c = r["counts"]
-                ui.open_row()
-                self._tile("Expected", c["expected"], GREY)
-                self._tile("Succeeded", c["succeeded"], GREEN)
-                self._tile("Failed", c["failed"], RED)
-                self._tile("Rejected", c["rejected"], ORANGE)
-                ui.close_row()
-                ui.open_row()
-                self._tile("Unfinished", c["unfinished"], AMBER)
-                self._tile("Missing", c["missing"] + c["unexpected"], RED)
-                self._tile("Workers", len(r.get("workers", [])), BLUE)
-                self._tile("Archive", f"{(r.get('final_archive') or {}).get('repositories', 0)} repos", BLUE)
-                ui.close_row()
-                if r.get("jatt"):
-                    self._status_line("luggage", BLUE, f"JATT capsule: {r['jatt']['repositories']} repos · "
-                                      f"sha256 {r['jatt']['sha256'][:16]}…", size=Size.Small)
-                elif s.error:
-                    self._status_line("warning_amber", AMBER, s.error, size=Size.Small)
-                problems = [i for i in r["identities"] if i["status"] not in {"succeeded"}][:6]
-                if problems:
-                    ui.add_heading("Needs attention", size=Size.Small)
-                    for p in problems:
-                        self._status_line("error" if p["status"] in {"failed", "missing", "unexpected"}
-                                          else "warning_amber", RED if p["status"] == "failed" else AMBER,
-                                          f"{p['repo_key']}: {p['status']} {p.get('reason') or ''}",
-                                          size=Size.Small)
-                ui.open_row()
-                ui.add_button("Open dashboard", lambda: _open(s.run_dir / "dashboard.html"))
-                ui.add_button("Open archive folder", lambda: _open(s.run_dir / "final"))
-                if r.get("jatt"):
-                    ui.add_button("Open JATT capsule", lambda: _open(s.run_dir / "final" / "jatt"))
-                if r["verdict"] == "incomplete":
-                    ui.add_button("Recover + resume",
-                                  lambda: threading.Thread(target=self.recover_and_resume, daemon=True).start())
-                ui.close_row()
-            ui.open_row()
-            ui.add_button("New run", lambda: self.show_setup())
-            ui.add_button("Close", self.close)
-            ui.close_row()
+                dot = ft.Container(width=28, height=28, border_radius=ft.BorderRadius.all(14),
+                                   border=ft.Border.all(2, ft.Colors.OUTLINE_VARIANT))
+            items.append(ft.Column([dot, ft.Text(label, size=12, weight=ft.FontWeight.W_600 if i == cur
+                                                 else ft.FontWeight.W_400)],
+                                   horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6))
+            if i < len(STEPS) - 1:
+                items.append(ft.Container(height=2, expand=True, margin=ft.Margin.only(bottom=18),
+                                          bgcolor=GREEN if i < cur else ft.Colors.OUTLINE_VARIANT))
+        return ft.Row(items, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
-        self._render(build)
+    def worker_card(w):
+        busy, starting = w["busy"], w.get("starting")
+        lead = (ft.ProgressRing(width=18, height=18, stroke_width=2.5, color=BLUE if busy else GREY)
+                if busy or starting else ft.Icon(I.CHECK_CIRCLE_OUTLINE, color=GREEN, size=20))
+        return ft.Container(col={"xs": 12, "sm": 6, "md": 3}, content=card(ft.Column([
+            ft.Row([lead, ft.Text(w["worker"], weight=ft.FontWeight.W_600)], spacing=10),
+            ft.Text(w["repo"] if busy else ("Starting RCC worker…" if starting else "Idle · queue drained"),
+                    size=13, max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS),
+            muted(f"{_dur(w['elapsed'])} on this repository" if busy else " ", 12),
+            ft.Row([pill(f"{w['done']} done", I.CHECK, GREEN)] +
+                   ([pill(f"{w['failed']} failed", I.CLOSE, RED)] if w["failed"] else []), spacing=6),
+        ], spacing=6), padding=16))
 
-    def run(self) -> None:
-        self.show_setup()
-        self.dialog_open = True
-        self.ui.run_dialog(title="Fetch Repos Bot", width=720, height=860, timeout=24 * 3600,
-                           theme="SYSTEM")
-        self.cancel()  # closing the window stops a running pipeline
+    def live_view():
+        title = ft.Text(f"Archiving {ctl.run.org}", size=24, weight=ft.FontWeight.W_700)
+        sub = muted("")
+        step_holder = ft.Container()
+        bar = ft.ProgressBar(value=None, bar_height=10, border_radius=ft.BorderRadius.all(5))
+        bar_text = muted("Listing repositories…")
+        tiles = ft.ResponsiveRow(spacing=12, run_spacing=12)
+        workers = ft.ResponsiveRow(spacing=12, run_spacing=12)
+        feed = ft.Column(spacing=6)
+        cancel_btn = ft.OutlinedButton("Cancel run", icon=I.STOP_CIRCLE, style=ft.ButtonStyle(color=RED),
+                                       on_click=lambda e: threading.Thread(target=ctl.cancel, daemon=True).start())
+        live.update(title=title, sub=sub, step=step_holder, bar=bar, bar_text=bar_text, tiles=tiles,
+                    workers=workers, feed=feed, results=False)
+        show(
+            card(ft.Column([
+                ft.Row([ft.Column([title, sub], spacing=2), ft.Row([
+                    ft.TextButton("Open logs", icon=I.FOLDER_OPEN,
+                                  on_click=lambda e: _open(ctl.run.run_dir / "logs")), cancel_btn])],
+                       alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Container(height=8), step_holder, ft.Container(height=8), bar, bar_text,
+            ], spacing=8), padding=28),
+            tiles,
+            ft.Column([section("Workers", I.ENGINEERING), workers], spacing=10),
+            card(ft.Column([section("Activity", I.BOLT), feed], spacing=8)),
+        )
+        render_live()
+
+    def render_live():
+        snap = ctl.snapshot()
+        if not snap or "bar" not in live:
+            return
+        stage = snap["stage"]
+        live["sub"].value = f"{snap['run_id']} · {_dur(snap['elapsed'])} elapsed" + \
+            (" · cancelling" if snap["cancelled"] else "")
+        live["step"].content = stepper(stage)
+        st, total, fin = snap["stats"], snap["total"], snap["finished_items"]
+        live["bar"].value = snap["progress"]
+        live["bar_text"].value = (
+            f"{fin} of {total} repositories finished · {int((snap['progress'] or 0) * 100)}%" if total
+            else ("Packing the JATT capsule…" if stage == "jatt"
+                  else "Returning orphaned claims to the queue…" if stage == "recovering"
+                  else "Listing repositories and recording the expected set…"))
+        live["tiles"].controls = [
+            stat("Queued", st.get("pending", 0), I.SCHEDULE, GREY),
+            stat("Cloning", st.get("in_progress", 0), I.SYNC, BLUE),
+            stat("Archived", st.get("done", 0), I.INVENTORY_2, GREEN),
+            stat("Failed", st.get("failed", 0), I.ERROR_OUTLINE, RED),
+        ]
+        live["workers"].controls = ([worker_card(w) for w in snap["workers"]] or
+                                    [ft.Container(col=12, content=muted("Workers start once the plan is ready."))])
+        rows = []
+        for a in snap["activity"]:
+            ok = a["status"] == "success"
+            rows.append(ft.Row([
+                ft.Icon(I.CHECK_CIRCLE if ok else I.CANCEL, color=GREEN if ok else RED, size=18),
+                ft.Text(a["repo"], size=13, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                muted(a["worker"], 12), muted(_dur(a["seconds"]), 12)], spacing=10))
+        live["feed"].controls = rows or [muted("Finished repositories appear here.")]
+        page.update()
+
+    # ------------------------------------------------------------- results
+    def results_view():
+        snap = ctl.snapshot()
+        report, run_dir = snap.get("report"), Path(snap["run_dir"])
+        live["results"] = True
+        if not report:
+            show(card(ft.Column([
+                ft.Row([ft.Icon(I.ERROR, color=RED, size=40),
+                        ft.Text("The run did not produce a report", size=22, weight=ft.FontWeight.W_700)]),
+                ft.Text(snap.get("error") or "Unknown error", selectable=True, size=13),
+                ft.Row([ft.FilledButton("Back to start", icon=I.ARROW_BACK, on_click=lambda e: setup_view()),
+                        ft.TextButton("Open logs", icon=I.FOLDER_OPEN,
+                                      on_click=lambda e: _open(run_dir / "logs"))]),
+            ], spacing=12), padding=28))
+            return
+        icon, color, title, blurb = VERDICT[report["verdict"]]
+        c = report["counts"]
+        archive = report.get("final_archive") or {}
+        hero = card(ft.Row([
+            ft.Container(ft.Icon(getattr(I, icon), color=color, size=40), width=72, height=72,
+                         border_radius=ft.BorderRadius.all(20), bgcolor=tint(color, 0.18),
+                         alignment=ft.Alignment.CENTER),
+            ft.Column([
+                ft.Text(title, size=26, weight=ft.FontWeight.W_700),
+                muted(blurb + (" The run was cancelled." if snap["cancelled"] else ""), 14),
+                ft.Row([pill("Complete" if report["complete"] else "Incomplete",
+                             I.TASK_ALT if report["complete"] else I.REPORT_PROBLEM,
+                             GREEN if report["complete"] else RED),
+                        pill(f"{c['succeeded']}/{c['expected']} archived", I.INVENTORY_2, BLUE),
+                        pill(f"{len(report.get('workers', []))} workers", I.ENGINEERING, GREY),
+                        pill(_dur(snap["elapsed"]), I.TIMER, GREY)], spacing=8, wrap=True),
+            ], spacing=6, expand=True),
+        ], spacing=20, vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=28,
+            bg=tint(color, 0.06), border=ft.Border.all(1, tint(color, 0.35)))
+        tiles = ft.ResponsiveRow([
+            stat("Archived", c["succeeded"], I.INVENTORY_2, GREEN),
+            stat("Failed", c["failed"], I.ERROR_OUTLINE, RED),
+            stat("Rejected", c["rejected"], I.BLOCK, ORANGE, "bad rows"),
+            stat("Unfinished", c["unfinished"] + c["missing"] + c["unexpected"], I.HOURGLASS_EMPTY, AMBER),
+        ], spacing=12, run_spacing=12)
+        actions = [ft.FilledButton("Open dashboard", icon=I.DASHBOARD, height=46,
+                                   on_click=lambda e: _open(run_dir / "dashboard.html")),
+                   ft.OutlinedButton(f"Archive folder · {archive.get('repositories', 0)} repos",
+                                     icon=I.FOLDER_ZIP, height=46, on_click=lambda e: _open(run_dir / "final"))]
+        if report.get("jatt"):
+            actions.append(ft.OutlinedButton("JATT capsule", icon=I.LUGGAGE, height=46,
+                                             on_click=lambda e: _open(run_dir / "final" / "jatt")))
+        if report["verdict"] == "incomplete":
+            def resume(_):
+                threading.Thread(target=ctl.recover_and_resume, daemon=True).start()
+            actions.append(ft.FilledButton("Recover + resume", icon=I.REPLAY, height=46, on_click=resume,
+                                           style=ft.ButtonStyle(bgcolor=AMBER)))
+        actions.append(ft.TextButton("New run", icon=I.ADD, on_click=lambda e: setup_view()))
+        attention = [i for i in report["identities"] if i["status"] != "succeeded"]
+        rows = [ft.Row([
+            ft.Icon(I.CANCEL if i["status"] in {"failed", "missing", "unexpected"} else I.WARNING_AMBER,
+                    color=RED if i["status"] in {"failed", "missing", "unexpected"} else AMBER, size=18),
+            ft.Text(i["repo_key"], size=13, weight=ft.FontWeight.W_500, width=300, max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS),
+            pill(i["status"], I.LABEL_OUTLINE, GREY),
+            muted(i.get("reason") or "", 12),
+        ], spacing=12) for i in attention[:12]]
+        extra = [card(ft.Column([section(f"Needs attention ({len(attention)})", I.FLAG)] + rows +
+                                ([muted(f"…and {len(attention) - 12} more in the dashboard", 12)]
+                                 if len(attention) > 12 else []), spacing=8))] if attention else []
+        archived = [i for i in report["identities"] if i["status"] == "succeeded"]
+        if archived:
+            def size(n):
+                return f"{n / 1048576:.1f} MB" if n and n >= 1048576 else f"{(n or 0) / 1024:.0f} KB"
+            repo_rows = [ft.Row([
+                ft.Icon(I.CHECK_CIRCLE, color=GREEN, size=18),
+                ft.Text(i["repo_key"], size=13, weight=ft.FontWeight.W_500, expand=True, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+                muted((i.get("final") or {}).get("worker_id") or "", 12),
+                ft.Text((i.get("final") or {}).get("commit") or "", size=12, font_family="monospace",
+                        width=110),
+                muted(_dur(((i.get("final") or {}).get("duration_ms") or 0) / 1000), 12),
+                muted(size(((i.get("final") or {}).get("artifact") or {}).get("bytes")), 12),
+            ], spacing=14) for i in archived[:25]]
+            extra.append(card(ft.Column([section(f"Archived repositories ({len(archived)})", I.INVENTORY_2)]
+                                        + repo_rows + ([muted(f"…and {len(archived) - 25} more in the dashboard", 12)]
+                                                       if len(archived) > 25 else []), spacing=8)))
+        if snap.get("error"):
+            extra.insert(0, card(ft.Row([ft.Icon(I.WARNING_AMBER, color=AMBER),
+                                         ft.Text(snap["error"], size=13, expand=True, selectable=True)])))
+        show(hero, tiles, ft.Row(actions, spacing=10, wrap=True), *extra)
+
+    async def ticker():
+        while True:
+            run = ctl.run
+            if run and live.get("results") and not run.finished:
+                live_view()  # a finished run became active again (recover + resume)
+            elif run and "bar" in live and not live.get("results"):
+                if run.finished:
+                    results_view()
+                else:
+                    render_live()
+            await asyncio.sleep(1.0)
+
+    setup_view()
+    page.run_task(ticker)
+    page.on_close = lambda e: threading.Thread(target=ctl.cancel, daemon=True).start()
+    return ctl
 
 
 def run_headless() -> None:
     env = dict(os.environ)
-    env.setdefault("FRB_STATE_DIR", str(STATE_DIR))
     if not (env.get("FRB_ORG") or env.get("ORG_NAME") or env.get("FRB_INPUT_FILE")):
         raise SystemExit("Headless mode needs FRB_ORG (or ORG_NAME / FRB_INPUT_FILE).")
-    print("[assistant] headless: running scripts/run_pipeline.sh")
-    rc = subprocess.call(["bash", str(PIPELINE)], cwd=ROOT, env=env)
+    print("[assistant] headless: running scripts/run_pipeline.sh", flush=True)
+    rc = subprocess.call(["bash", str(control.PIPELINE)], cwd=ROOT, env=env)
     if rc:
         raise SystemExit(rc)
 
@@ -620,9 +474,18 @@ def assistant_org():
     if _headless():
         run_headless()
         return
+    import flet as ft
+
     reason = choose_view()
+    kwargs = {}
     if reason:
-        port = os.environ.setdefault("FLET_SERVER_PORT", "8550")
-        print(f"[assistant] opening in your browser at http://127.0.0.1:{port} ({reason}). "
-              "Install libmpv2 for the desktop window, or set FRB_ASSISTANT_VIEW=desktop.", flush=True)
-    FetchReposAssistant().run()
+        host, port = web_endpoint()
+        kwargs = {"view": ft.AppView.WEB_BROWSER, "host": host, "port": port}
+        os.environ["FLET_FORCE_WEB_SERVER"] = "1"
+        print(f"[assistant] opening in your browser at http://{host}:{port} ({reason})", flush=True)
+    controllers = []
+    try:
+        ft.run(lambda page: controllers.append(build(page)), **kwargs)
+    finally:
+        for ctl in controllers:  # closing the window stops a running pipeline
+            ctl.cancel()
