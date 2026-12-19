@@ -28,10 +28,13 @@ rcc:
         - gitpython==3.2.1 # https://pypi.org/project/GitPython
         # Dashboard
         - jinja2==3.1.6 # https://pypi.org/project/Jinja2
-        # Assistant UI. flet treats a Linux session without DISPLAY as a server and
-        # switches to web mode, which would pip-install flet-web + the newest FastAPI
-        # at runtime; flet-web 0.82.2 passes `openapi_prefix`, removed in FastAPI
-        # 0.145.0. Pinning both keeps the holotree immutable and the UI working.
-        - rpaframework-assistant==7.0.0 # https://pypi.org/project/rpaframework-assistant
+        # Assistant UI: flet directly (Material 3). The Linux desktop client is the
+        # "light" build, which needs only GTK3, not libmpv.so.2 (the full client's
+        # media stack failed on hosts without it). RCC layers take no environment
+        # markers, so macOS/Windows hosts would swap this for flet-desktop==0.82.2.
+        # flet-web 0.82.2 passes `openapi_prefix`, removed in FastAPI 0.145.0, so both
+        # are pinned for browser mode (and nothing is pip-installed at runtime).
+        - flet==0.82.2 # https://pypi.org/project/flet
+        - flet-desktop-light==0.82.2 # https://pypi.org/project/flet-desktop-light
         - flet-web==0.82.2 # https://pypi.org/project/flet-web
         - fastapi==0.144.0 # https://pypi.org/project/fastapi  (last release accepting openapi_prefix)
