@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fetch Repos · {{ report.run_id }} · {{ title }}</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f6f7f9; --surface-1: #ffffff; --surface-2: #f0f2f5; --border: #e1e4e8;
+    --text-primary: #191919; --text-secondary: #5f6368; --text-muted: #80868b;
+    --accent: #257de0;
+    --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d; --neutral: #9aa0a6;
+    --good-ink: #006c10; --warning-ink: #7a5300; --serious-ink: #9b3d12; --critical-ink: #a3191a;
+    --shadow: 0 1px 2px rgba(0,0,0,.06), 0 1px 3px rgba(0,0,0,.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-0: #111111; --surface-1: #191919; --surface-2: #232323; --border: #2f2f2f;
+      --text-primary: #efefef; --text-secondary: #b0b0b0; --text-muted: #8a8a8a;
+      --accent: #338ced;
+      --good-ink: #5ad46a; --warning-ink: #fbc74a; --serious-ink: #f5a582; --critical-ink: #ff7b7b;
+      --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--surface-0); color: var(--text-primary); }
+  a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px 20px 48px; }
+  header.hero { display: flex; gap: 20px; align-items: center; flex-wrap: wrap;
+                background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+                padding: 20px 24px; box-shadow: var(--shadow); }
+  .hero .badge { width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center;
+                 font-size: 28px; font-weight: 700; color: #fff; flex: none; }
+  .hero h1 { margin: 0; font-size: 26px; letter-spacing: -.01em; }
+  .hero p { margin: 4px 0 0; color: var(--text-secondary); }
+  .hero .meta { margin-left: auto; text-align: right; color: var(--text-secondary); font-size: 12.5px; }
+  .flags { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .flag { display: inline-flex; gap: 6px; align-items: center; padding: 3px 10px; border-radius: 999px;
+          background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; }
+  .bg-good { background: var(--good); } .bg-warning { background: var(--warning); }
+  .bg-serious { background: var(--serious); } .bg-critical { background: var(--critical); }
+  .bg-neutral { background: var(--neutral); }
+  .ink-good { color: var(--good-ink); } .ink-warning { color: var(--warning-ink); }
+  .ink-serious { color: var(--serious-ink); } .ink-critical { color: var(--critical-ink); }
+  section { margin-top: 20px; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--text-secondary); text-transform: uppercase;
+       letter-spacing: .06em; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+          padding: 16px 18px; box-shadow: var(--shadow); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .kpi .v { font-size: 28px; font-weight: 650; letter-spacing: -.02em; }
+  .kpi .l { color: var(--text-secondary); font-weight: 600; }
+  .kpi .s { color: var(--text-muted); font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: minmax(280px, 1fr) 2fr; gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  .meter { display: grid; grid-template-columns: 130px 1fr 44px; gap: 10px; align-items: center;
+           margin: 9px 0; }
+  .meter .name { display: flex; gap: 6px; align-items: center; }
+  .track { height: 10px; border-radius: 5px; background: var(--surface-2); overflow: hidden; }
+  .fill { height: 100%; border-radius: 4px; }
+  .meter .n { text-align: right; font-variant-numeric: tabular-nums; }
+  .icon { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+          color: #fff; font-size: 11px; font-weight: 700; flex: none; }
+  .timeline { position: relative; }
+  .lane { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: center; margin: 6px 0; }
+  .lane .who { color: var(--text-secondary); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
+  .bars { position: relative; height: 22px; background: var(--surface-2); border-radius: 6px; }
+  .bar { position: absolute; top: 3px; height: 16px; border-radius: 4px; outline: 2px solid var(--surface-1);
+         cursor: default; }
+  .bar.warning { background-image: repeating-linear-gradient(45deg, transparent 0 4px, rgba(0,0,0,.25) 4px 6px); }
+  .axis { display: grid; grid-template-columns: 110px 1fr; gap: 10px; color: var(--text-muted); font-size: 11.5px; }
+  .ticks { position: relative; height: 16px; }
+  .ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  .ticks span:first-child { transform: none; } .ticks span:last-child { transform: translateX(-100%); }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--text-secondary); font-size: 12.5px; margin-top: 8px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .chip { border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary);
+          border-radius: 999px; padding: 4px 11px; font: inherit; font-size: 12.5px; cursor: pointer;
+          display: inline-flex; gap: 6px; align-items: center; }
+  .chip[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .chip .count { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  input[type=search] { margin-left: auto; min-width: 240px; padding: 6px 10px; border-radius: 8px;
+          border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary); font: inherit; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-secondary);
+       cursor: pointer; user-select: none; white-space: nowrap; position: sticky; top: 0; background: var(--surface-1); }
+  th[aria-sort="ascending"]::after { content: " ▲"; } th[aria-sort="descending"]::after { content: " ▼"; }
+  tbody tr:hover { background: var(--surface-2); }
+  .pill { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; white-space: nowrap; }
+  .reason { font-family: ui-monospace, monospace; font-size: 12px; }
+  .msg { color: var(--text-secondary); font-size: 12.5px; max-width: 420px; overflow-wrap: anywhere; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .scroll { max-height: 640px; overflow: auto; border-radius: 8px; }
+  .issues li { margin: 6px 0; } .issues .k { font-family: ui-monospace, monospace; font-size: 12px; font-weight: 600; }
+  .empty { color: var(--text-muted); padding: 18px; text-align: center; }
+  #tip { position: fixed; pointer-events: none; background: var(--text-primary); color: var(--surface-1);
+         padding: 5px 9px; border-radius: 6px; font-size: 12px; opacity: 0; transition: opacity .08s; z-index: 10; }
+  footer { margin-top: 28px; color: var(--text-muted); font-size: 12px; }
+  @media (forced-colors: active) { .bar, .fill, .icon { forced-color-adjust: none; border: 1px solid CanvasText; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <div class="badge bg-{{ verdict_css }}" aria-hidden="true">{{ verdict_icon }}</div>
+    <div>
+      <h1>{{ title }}</h1>
+      <p>{{ blurb }}</p>
+      <div class="flags">
+        <span class="flag"><span class="icon bg-{{ 'good' if report.complete else 'critical' }}">{{ '✓' if report.complete else '✕' }}</span>
+          Complete: <strong>{{ 'yes' if report.complete else 'no' }}</strong></span>
+        <span class="flag"><span class="icon bg-{{ 'good' if report.success else 'serious' }}">{{ '✓' if report.success else '!' }}</span>
+          All succeeded: <strong>{{ 'yes' if report.success else 'no' }}</strong></span>
+        {% if final_archive.path %}
+        <span class="flag">📦 <a href="{{ final_archive.path }}">all-repos.zip</a>
+          · {{ final_archive.repositories }} repos · {{ final_archive_size }}</span>
+        {% endif %}
+        <span class="flag"><a href="final/report.json">report.json</a></span>
+        <span class="flag"><a href="final/results.csv">results.csv</a></span>
+        {% if report.manifest %}<span class="flag"><a href="{{ report.manifest.path }}">manifest.json</a></span>{% endif %}
+        {% if report.jatt %}<span class="flag">🧳 <a href="{{ report.jatt.haul }}">JATT capsule</a></span>{% endif %}
+      </div>
+    </div>
+    <div class="meta">
+      <div>Run <code>{{ report.run_id }}</code></div>
+      <div>{{ report.generated_at }}</div>
+      <div>{{ report.adapter }} · <code>{{ report.queues.repos }}</code></div>
+    </div>
+  </header>
+
+  <section aria-label="Key figures">
+    <div class="kpis">
+      {% for label, value, sub in kpis %}
+      <div class="card kpi"><div class="l">{{ label }}</div><div class="v">{{ value }}</div><div class="s">{{ sub }}</div></div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Outcome</h2>
+      {% for m in meters %}
+      <div class="meter">
+        <span class="name"><span class="icon bg-{{ m.css }}">{{ m.icon }}</span>{{ m.label }}</span>
+        <span class="track" role="img" aria-label="{{ m.label }} {{ m.count }} of {{ report.counts.expected }}">
+          <span class="fill bg-{{ m.css }}" style="display:block;width:{{ '%.2f'|format(m.pct) }}%"></span></span>
+        <span class="n">{{ m.count }}</span>
+      </div>
+      {% endfor %}
+      <div class="s" style="color:var(--text-muted);font-size:12px;margin-top:8px">
+        of {{ report.counts.expected }} expected · {{ report.counts.duplicates }} duplicates ·
+        {{ report.counts.still_reserved }} still reserved · {{ report.counts.missing_results }} missing results
+      </div>
+    </div>
+    <div class="card">
+      <h2>Workers over time</h2>
+      {% if timeline.lanes %}
+      <div class="timeline">
+        {% for lane in timeline.lanes %}
+        <div class="lane"><span class="who" title="{{ lane.worker_id }}">{{ lane.worker_id }}</span>
+          <div class="bars">
+            {% for b in lane.bars %}<span class="bar bg-{{ b.css }} {{ b.css }}" data-tip="{{ b.tip }}" aria-label="{{ b.tip }}"
+              style="left:{{ '%.3f'|format(b.left) }}%;width:{{ '%.3f'|format(b.width) }}%"></span>{% endfor %}
+          </div></div>
+        {% endfor %}
+        <div class="axis"><span></span><div class="ticks">{% for t in timeline.ticks %}<span style="left:{{ t.left }}%">{{ t.label }}</span>{% endfor %}</div></div>
+      </div>
+      <div class="legend"><span><i class="bg-good"></i>✓ Succeeded</span><span><i class="bg-critical"></i>✕ Failed</span>
+        <span><i class="bg-warning" style="background-image:repeating-linear-gradient(45deg,transparent 0 3px,rgba(0,0,0,.3) 3px 5px)"></i>◷ Abandoned (interrupted)</span></div>
+      {% else %}<div class="empty">No consumer attempts in this run.</div>{% endif %}
+    </div>
+  </section>
+
+  {% if issues %}
+  <section class="card">
+    <h2>Reconciliation issues ({{ issues|length }})</h2>
+    <ul class="issues">
+      {% for i in issues %}<li><span class="k ink-critical">{{ i.kind }}</span>
+        {% if i.repo_key %} · <code>{{ i.repo_key }}</code>{% endif %}{% if i.item_id %} · item <code>{{ i.item_id[:8] }}</code>{% endif %}
+        — {{ i.detail if i.detail is string else i.detail|tojson }}</li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <h2>Repositories</h2>
+    <div class="toolbar" role="toolbar" aria-label="Filter by status">
+      <button class="chip" data-filter="all" aria-pressed="true">All <span class="count">{{ rows|length }}</span></button>
+      {% for s in statuses %}{% set n = rows|selectattr('status', 'equalto', s.key)|list|length %}{% if n %}
+      <button class="chip" data-filter="{{ s.key }}" aria-pressed="false"><span class="icon bg-{{ s.css }}">{{ s.icon }}</span>{{ s.label }} <span class="count">{{ n }}</span></button>
+      {% endif %}{% endfor %}
+      <input type="search" id="q" placeholder="Search repository, reason, worker…" aria-label="Search">
+    </div>
+    <div class="scroll">
+    <table id="repos">
+      <thead><tr>
+        <th data-k="status">Status</th><th data-k="repo">Repository</th><th data-k="reason">Reason</th>
+        <th data-k="worker">Worker</th><th data-k="attempts" class="num">Attempts</th>
+        <th data-k="duration" class="num">Duration</th><th>Commit</th><th>Artifact</th><th>Logs</th>
+      </tr></thead>
+      <tbody>
+      {% for r in rows %}
+      <tr data-status="{{ r.status }}" data-repo="{{ r.repo_key|lower }}" data-reason="{{ r.reason|lower }}"
+          data-worker="{{ r.worker }}" data-attempts="{{ r.attempts }}" data-duration="{{ r.duration_ms or 0 }}">
+        <td><span class="pill ink-{{ r.css }}"><span class="icon bg-{{ r.css }}">{{ r.icon }}</span>{{ r.label }}</span></td>
+        <td>{% if r.url and r.url.startswith('http') %}<a href="{{ r.url }}">{{ r.repo_key }}</a>{% else %}{{ r.repo_key }}{% endif %}</td>
+        <td><span class="reason">{{ r.reason }}</span>{% if r.message %}<div class="msg">{{ r.message }}</div>{% endif %}</td>
+        <td class="mono">{{ r.worker }}</td>
+        <td class="num">{{ r.attempts }}</td>
+        <td class="num">{{ r.duration }}</td>
+        <td class="mono">{{ r.commit }}</td>
+        <td>{% if r.artifact %}<a href="{{ r.artifact.path }}" title="sha256 {{ r.artifact.sha256 }}">zip</a> · {{ r.artifact_size }} <span class="ink-good" title="digest verified">✓</span>{% else %}—{% endif %}</td>
+        <td>{% for l in r.logs %}<a href="{{ l }}">#{{ loop.index }}</a>{% if not loop.last %} {% endif %}{% else %}—{% endfor %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" class="empty">No repositories in this run (empty input).</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Workers</h2>
+      {% if workers %}
+      <table><thead><tr><th>Worker</th><th class="num">Attempts</th><th class="num">✓</th><th class="num">✕</th><th class="num">Abandoned</th><th class="num">Busy</th><th>Logs</th></tr></thead>
+      <tbody>{% for w in workers %}<tr><td class="mono">{{ w.worker_id }}</td><td class="num">{{ w.attempts }}</td>
+        <td class="num">{{ w.succeeded }}</td><td class="num">{{ w.failed }}</td><td class="num">{{ w.abandoned }}</td>
+        <td class="num">{{ w.busy }}</td>
+        <td>{% for l in w.launches %}{% if l.log_html %}<a href="{{ l.log_html }}">{{ l.launch }}</a>{% else %}{{ l.launch }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endfor %}</tbody></table>
+      {% else %}<div class="empty">No workers ran (nothing was pending).</div>{% endif %}
+    </div>
+    <div class="card">
+      <h2>Run details</h2>
+      <table><tbody>
+        <tr><td>Queues</td><td class="mono">{{ report.queues.seed }} → {{ report.queues.repos }} → {{ report.queues.results }}</td></tr>
+        <tr><td>Results published</td><td>{{ report.counts.results }} ({{ report.counts.superseded_attempts }} superseded, {{ report.counts.abandoned_attempts }} abandoned attempts)</td></tr>
+        <tr><td>Role logs</td><td>{% for label, ls in role_launches.items() %}{{ label }}: {% for l in ls %}{% if l.log_html %}<a href="{{ l.log_html }}">{{ l.launch }}</a>{% else %}{{ l.launch }}{% endif %} {% endfor %}<br>{% endfor %}</td></tr>
+        {% if report.recoveries %}<tr><td>Orphan recoveries</td><td>{% for r in report.recoveries %}{{ r.recovered|length }} item(s) older than {{ r.older_than_minutes }} min<br>{% endfor %}</td></tr>{% endif %}
+        {% if final_archive.sha256 %}<tr><td>Archive sha256</td><td class="mono">{{ final_archive.sha256 }}</td></tr>{% endif %}
+        {% if report.jatt %}<tr><td>JATT capsule</td><td><a href="{{ report.jatt.haul }}">{{ report.jatt.haul }}</a> · sha256 <span class="mono">{{ report.jatt.sha256[:16] }}…</span></td></tr>{% endif %}
+      </tbody></table>
+    </div>
+  </section>
+
+  <footer>Generated by Fetch Repos Bot from <code>final/report.json</code>. Links are relative to the run directory.</footer>
+</main>
+<div id="tip" role="tooltip"></div>
+<script>
+(() => {
+  const rows = [...document.querySelectorAll('#repos tbody tr[data-status]')];
+  const chips = [...document.querySelectorAll('.chip[data-filter]')];
+  const q = document.getElementById('q');
+  let filter = 'all';
+  const apply = () => {
+    const term = q.value.trim().toLowerCase();
+    rows.forEach(r => {
+      const okStatus = filter === 'all' || r.dataset.status === filter;
+      const okText = !term || [r.dataset.repo, r.dataset.reason, r.dataset.worker.toLowerCase()].some(v => v.includes(term));
+      r.hidden = !(okStatus && okText);
+    });
+  };
+  chips.forEach(c => c.addEventListener('click', () => {
+    filter = c.dataset.filter; chips.forEach(x => x.setAttribute('aria-pressed', String(x === c))); apply();
+  }));
+  q.addEventListener('input', apply);
+  const order = {{ statuses|map(attribute='key')|list|tojson }};
+  document.querySelectorAll('#repos th[data-k]').forEach(th => th.addEventListener('click', () => {
+    const k = th.dataset.k, dir = th.getAttribute('aria-sort') === 'ascending' ? -1 : 1;
+    document.querySelectorAll('#repos th').forEach(x => x.removeAttribute('aria-sort'));
+    th.setAttribute('aria-sort', dir === 1 ? 'ascending' : 'descending');
+    const val = r => k === 'status' ? order.indexOf(r.dataset.status)
+      : (k === 'attempts' || k === 'duration') ? Number(r.dataset[k]) : (r.dataset[k] || '');
+    const tbody = document.querySelector('#repos tbody');
+    rows.sort((a, b) => (val(a) > val(b) ? 1 : val(a) < val(b) ? -1 : 0) * dir).forEach(r => tbody.appendChild(r));
+  }));
+  const tip = document.getElementById('tip');
+  document.querySelectorAll('.bar[data-tip]').forEach(b => {
+    b.addEventListener('mousemove', e => { tip.textContent = b.dataset.tip; tip.style.opacity = 1;
+      tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; });
+    b.addEventListener('mouseleave', () => { tip.style.opacity = 0; });
+  });
+})();
+</script>
+</body>
+</html>

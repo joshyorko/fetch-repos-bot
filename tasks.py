@@ -193,6 +193,14 @@ def producer():
     """Record the expected identities (manifest) and publish one item per repository."""
     cfg = config.apply_role_env("producer")
     logger = _logger()
+    if cfg.manifest_path.exists():
+        previous = json.loads(cfg.manifest_path.read_text())
+        if previous.get("complete"):
+            # Resume (same FRB_RUN_ID): production already finished; never rewrite the
+            # expected identities, or a drained seed queue would erase them.
+            logger.info("Production already complete for %s (%s expected); nothing to do",
+                        cfg.run_id, len(previous.get("entries", [])))
+            return
     manifest = {"run_id": cfg.run_id, "complete": False, "entries": [], "seed_failures": [],
                 "seeds": 0, "enqueued": 0, "started_at": _now()}
     _write_json(cfg.manifest_path, manifest)  # visible as incomplete until production ends
@@ -274,14 +282,17 @@ def _clone_and_archive(cfg, payload: dict, attempt_id: str, scratch: Path, item_
         with log.suppress_variables():
             repo = Repo.clone_from(_authenticated_url(url), target, depth=1)
     except GitCommandError as git_err:
-        detail = redact(str(git_err))
+        stderr = str(getattr(git_err, "stderr", "") or git_err)
+        lines = [ln.strip(" '\"") for ln in stderr.splitlines()]
+        useful = [ln for ln in lines if ln.lower().startswith(("fatal:", "remote:", "error:"))]
+        detail = redact(" | ".join(useful) or lines[-1] if lines else "git clone failed")
         item_log.line(f"clone failed: {detail}")
         lowered = str(git_err).lower()
         if any(marker in lowered for marker in NETWORK_ERROR_MARKERS):
             raise ApplicationException(code="NETWORK_ERROR",
                                        message=redact(f"Network error cloning {key}")) from None
         raise BusinessException(code="GIT_ERROR",
-                                message=redact(f"Git error cloning {key}: {detail[-300:]}")) from None
+                                message=f"Git error cloning {key}: {detail[-300:]}") from None
     commit = repo.head.commit.hexsha[:12] if repo.head.is_valid() else "empty"
     repo.close()
     item_log.line(f"cloned commit={commit}")

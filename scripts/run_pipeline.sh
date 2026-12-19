@@ -74,7 +74,7 @@ fi
 stage "reporter"
 reporter_rc=0
 rcc_task Reporter reporter || reporter_rc=$?
-tail -n 1 "$RUN_DIR/logs/console/reporter.log" | grep '^{' || true
+grep -a '^{"verdict"' "$RUN_DIR/logs/console/reporter.log" | tail -n 1 || true
 stage "done rc=$reporter_rc"
 echo "Report:    $RUN_DIR/final/report.json"
 echo "Dashboard: $RUN_DIR/dashboard.html"
