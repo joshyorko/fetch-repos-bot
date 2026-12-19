@@ -2,8 +2,8 @@
 
 One run = one queue ladder in one work item backend plus one run directory:
 
-    <state>/workitems.db                 shared SQLite queue DB (default adapter)
-    <state>/work_item_files/             SDK attachment root
+    <state>/runs/<run_id>/workitems.db       shared SQLite queue DB (default adapter)
+    <state>/runs/<run_id>/work_item_files/   SDK attachment root
     <state>/runs/<run_id>/manifest.json  expected identities (written by the producer)
     <state>/runs/<run_id>/artifacts/     verified per-repo archives (one per attempt)
     <state>/runs/<run_id>/logs/<role-or-worker>/attempt-<n>/   Robocorp logs + item logs
@@ -16,7 +16,8 @@ Queue ladder (explicit per role, never adapter-default suffixes):
     fetch_repos_<run>_repos    Producer -> Consumers (shared, atomically reserved)
     fetch_repos_<run>_results  Consumers -> Reporter
 
-The state dir lives outside ``output/`` on purpose: RCC owns ``output/`` (its
+One DB per run keeps orphan recovery run-scoped: the SDK's SQLite
+``recover_orphaned_work_items`` is not filtered by queue. The state dir lives outside ``output/`` on purpose: RCC owns ``output/`` (its
 artifacts dir) and may clean it, and several RCC processes share it.
 """
 
@@ -136,14 +137,14 @@ def apply_role_env(role: str, cfg: RunConfig | None = None) -> RunConfig:
             "classic compatibility fixtures, not this pipeline."
         )
     if "sqlite" in adapter.lower():
-        cfg.state_dir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("RC_WORKITEM_DB_PATH", str(cfg.state_dir / "workitems.db"))
+        cfg.run_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("RC_WORKITEM_DB_PATH", str(cfg.run_dir / "workitems.db"))
         db_path = Path(os.environ["RC_WORKITEM_DB_PATH"])
         if not db_path.is_absolute():
             raise ConfigError("RC_WORKITEM_DB_PATH must be absolute so all workers share it.")
         if ROBOT_ROOT / "output" in db_path.resolve().parents:
             raise ConfigError("Keep the SQLite DB outside output/ (RCC's artifacts dir).")
-    os.environ.setdefault("RC_WORKITEM_FILES_DIR", str(cfg.state_dir / "work_item_files"))
+    os.environ.setdefault("RC_WORKITEM_FILES_DIR", str(cfg.run_dir / "work_item_files"))
     inp, out = cfg.queues_for(role)
     _set("RC_WORKITEM_QUEUE_NAME", inp)
     _set("RC_WORKITEM_OUTPUT_QUEUE_NAME", out)

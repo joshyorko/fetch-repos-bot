@@ -1,34 +1,39 @@
 # For more details on the format and content:
 # https://github.com/joshyorko/rcc/blob/master/docs/recipes.md#what-is-in-robotyaml
 #
-# Work items: actions-work-items (adapter picked by RC_WORKITEM_ADAPTER in the env file).
-# Queue ladder: fetch_repos -> fetch_repos_output -> fetch_repos_results
-#   rcc run -t Producer -e devdata/env-sqlite-producer.json
-#   rcc run -t Consumer -e devdata/env-sqlite-consumer.json
-#   rcc run -t Reporter -e devdata/env-sqlite-reporter.json
+# Shared-queue workers (one host / one CI job, one SQLite DB per run outside output/):
+#   FRB_ORG=<org> FRB_MAX_WORKERS=4 scripts/run_pipeline.sh
+# or step by step with the same FRB_RUN_ID in every process:
+#   rcc run -t Seed --silent        # FRB_ORG=<org> or FRB_INPUT_FILE=<payload.json>
+#   rcc run -t Producer --silent
+#   rcc run -t QueueStatus --silent # writes <run>/pending-repos.txt
+#   FRB_WORKER_ID=worker-1 rcc run -t Consumer --silent &   # x min(max_workers, pending)
+#   wait
+#   rcc run -t Reporter --silent    # exits non-zero unless the run reconciles complete
 
 tasks:
+  Seed:
+    shell: python -m fetchbot.seed
   Producer:
-    shell: python -m robocorp.tasks run tasks.py -t producer
+    shell: python -m fetchbot.launch producer
+  QueueStatus:
+    shell: python -m fetchbot.queues status
   Consumer:
-    shell: python -m robocorp.tasks run tasks.py -t consumer
+    shell: python -m fetchbot.launch consumer
   Reporter:
-    shell: python -m robocorp.tasks run tasks.py -t reporter
-  GenerateConsolidatedDashboard:
-    shell: python -m robocorp.tasks run generate_consolidated_dashboard.py -t generate_consolidated_dashboard
+    shell: python -m fetchbot.launch reporter
+  Dashboard:
+    shell: python -m fetchbot.launch dashboard
   AssistantOrg:
     shell: python -m robocorp.tasks run assistant.py -t assistant_org
 
-# Queue helpers for any SDK adapter: rcc run --dev -t <Task> -e devdata/env-<backend>-<role>.json
 devTasks:
-  SeedQueue:
-    shell: python scripts/seed_queue.py
   InspectQueue:
-    shell: python scripts/inspect_queue.py
+    shell: python -m fetchbot.queues inspect
   RecoverOrphanedItems:
-    shell: python scripts/recover_orphaned_items.py
-  ListWorkItems:
-    shell: python -m robocorp.tasks run scripts/listworkitems.py -t list_work_items
+    shell: python -m fetchbot.queues recover
+  UnitTests:
+    shell: python -m unittest discover -s tests -v
 
 environmentConfigs:
   - environment_windows_amd64_freeze.yaml
