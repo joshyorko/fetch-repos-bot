@@ -44,6 +44,7 @@ Other entry points:
 
 | Command | What it does |
 |---|---|
+| `rcc run -t Runner` | Browse local robots, run one RCC task or start a parallel Fetch Repos archive |
 | `rcc run -t AssistantOrg` | Guided UI: setup + preflight, live per-worker progress with cancel, results with recover/resume |
 | `FRB_ORG=<org> rcc run -t JATT --silent` | Fetch (or reuse `FRB_RUN_ID`) and pack the run into a [Josh's All the Things](https://github.com/joshyorko/josh-all-the-things) capsule |
 | `rcc run -t Dashboard --silent` | Re-render the dashboard from `final/report.json` |
@@ -51,6 +52,37 @@ Other entry points:
 | `rcc run --dev -t RecoverOrphanedItems --silent` | Return stale reservations to the queue (see [recovery limits](#recovery-limits)) |
 | `rcc run --dev -t UnitTests --silent` | Reconciliation, artifact and dashboard unit tests |
 | `scripts/acceptance.sh` | Offline end-to-end acceptance with real RCC workers (below) |
+
+### Local Robot Runner preview
+
+Run `rcc run -t Runner` from this checkout. The browser opens on this machine.
+If it doesn't open automatically, use the private file link printed in the terminal.
+Keep the terminal open and press Ctrl+C there to stop the runner. Closing the tab
+leaves the current job running.
+
+Use **Load folder** to read a robot folder or its immediate children. You can
+also set `ROBOT_FOLDER` when starting the runner. This checkout stays at the top.
+Check the path under the robot name when two checkouts have the same name.
+
+- **Full run** uses this checkout's Fetch Repos pipeline and shared queue. Choose
+  a GitHub account and worker limit. For recovery and JATT options use `AssistantOrg`.
+- **Tasks** and **Developer** run a selected entry from `tasks` or `devTasks`
+  once. Tests appear wherever the robot lists them. Supply required environment
+  variables before launching the runner.
+
+The read-only console follows stdout and stderr as complete lines arrive.
+Select a worker or source, filter text, pause scrolling, expand the console,
+or save the visible lines. Pause leaves the job running. Refreshing the page
+replays up to 512 lines from the latest run while the runner is open. Longer
+lines (over 2 KiB) are omitted. Output buffered by a robot appears when it
+flushes. Fetch Repos keeps its separate run logs on disk.
+
+The console masks common credentials before buffering. Review output before
+sharing it because a robot can print other sensitive data.
+
+Only load trusted local projects. Browsing reads manifests. Starting a task
+executes its code in place with your permissions and inherited environment.
+Stopping a process cannot undo external actions. One launch is active at a time.
 
 **Private repositories.** With a token, the producer lists everything the token
 can see. For *your own* account (the token's login) it uses `/user/repos`, so

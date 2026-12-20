@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robot Runner</title>
+<link rel="stylesheet" href="/runner.css">
+<main>
+<header>
+  <div class="brand"><span class="logo" aria-hidden="true">›_</span> Robot Runner</div>
+  <form id="load"><input id="folder" aria-label="Local robot folder" required placeholder="Path to a robot or folder of robots"><button>Load folder</button></form>
+</header>
+<p id="error" role="alert"></p>
+<section id="monitor" hidden>
+  <div class="bar">
+    <span id="state" role="status"></span><strong id="job"></strong>
+    <span id="progress"></span><button id="stop" hidden>Stop run</button>
+    <button id="fold" aria-expanded="true">Collapse</button>
+  </div>
+  <div id="details">
+    <aside hidden id="pool">
+      <div class="bar"><b>Workers</b><span id="processed"></span></div>
+      <progress id="bar"></progress>
+      <div id="workers"></div>
+    </aside>
+    <div id="terminal">
+      <div class="tools">
+        <b>Console</b>
+        <select id="source" aria-label="Log source"><option value="">All sources</option></select>
+        <input type="search" id="find" placeholder="Filter output" aria-label="Filter output">
+        <button id="follow" aria-pressed="true">Pause</button>
+        <button id="save" title="Download visible lines">Save</button>
+        <button id="expand" aria-pressed="false">Expand</button>
+      </div>
+      <div id="lines" tabindex="0" role="region" aria-label="Run output"></div>
+      <div class="foot"><span id="connection"></span><span id="counter"></span></div>
+    </div>
+  </div>
+  <div id="path"></div>
+</section>
+<div class="bar library">
+  <h1>Robots</h1><span id="total"></span>
+  <input type="search" id="search" placeholder="Find a robot or task" aria-label="Find a robot or task">
+  <button id="refresh">Refresh</button>
+</div>
+<p id="skipped"></p>
+<div id="robots"></div>
+</main>
+<template id="card">
+  <article>
+    <div class="bar"><h2></h2><span class="count"></span></div>
+    <small class="location"></small>
+    <div class="tasks"></div>
+    <details><summary></summary><div class="devTasks"></div></details>
+  </article>
+</template>
+<template id="archive">
+  <form class="pipeline">
+    <b>Archive repositories</b>
+    <input name="org" aria-label="GitHub user or organization" placeholder="GitHub user or organization" required maxlength="39" pattern="[A-Za-z0-9][A-Za-z0-9\-]{0,38}">
+    <div class="bar">
+      <label>Workers <input name="workers" type="number" min="1" max="16" value="4" required></label>
+      <button class="run">Run pipeline</button>
+    </div>
+  </form>
+</template>
+<script src="/runner.js"></script>
+</html>

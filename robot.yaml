@@ -28,6 +28,8 @@ tasks:
     shell: python -m fetchbot.jatt
   AssistantOrg:
     shell: python -m robocorp.tasks run assistant.py -t assistant_org
+  Runner:
+    shell: python -m runner
 
 devTasks:
   InspectQueue:

@@ -82,7 +82,8 @@ def _logger() -> RobotLog:
 def _protect_secrets(task):
     """Keep the token out of Robocorp's auto-instrumented logs for every task."""
     secrets.protect_logs()
-    yield
+    with log.setup_log(output_log_level="info" if os.getenv("FRB_LIVE_CONSOLE") == "1" else None):
+        yield
 
 
 def _strip_userinfo(url: str) -> str:
