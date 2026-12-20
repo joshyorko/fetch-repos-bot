@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,6 +95,10 @@ class RunConfig:
     def relative(self, path: Path) -> str:
         """Path relative to the run dir (what reports and the dashboard link to)."""
         return Path(path).resolve().relative_to(self.run_dir.resolve()).as_posix()
+
+
+def new_run_id() -> str:
+    return f"run-{uuid.uuid4().hex}"
 
 
 def load() -> RunConfig:

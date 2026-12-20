@@ -1,6 +1,6 @@
 name: Fetch Repos (shared-queue workers)
 
-# One job runs the whole ladder: Seed -> Producer -> N concurrent Consumers that
+# One job runs the whole ladder: Producer -> N concurrent Consumers that
 # reserve from one shared SQLite queue -> Reporter. There is deliberately no
 # job matrix: copying a SQLite DB into separate runner pods would create
 # independent queues. Distributed workers need a qualified shared queue service

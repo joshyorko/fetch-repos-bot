@@ -11,10 +11,9 @@ its log and scratch directories. A slow repository delays one worker, not a
 precomputed slice.
 
 ```text
-Seed ─▶ fetch_repos_<run> ─▶ Producer ─▶ fetch_repos_<run>_repos ─┬─▶ Consumer worker-1 ─┐
-        (seed payload)        (manifest:   (one item per repo,     ├─▶ Consumer worker-2 ─┼─▶ fetch_repos_<run>_results ─▶ Reporter
-                               expected     atomically reserved)   └─▶ Consumer worker-N ─┘     (one result per attempt)    (reconcile, archive,
-                               identities)                                                                                     dashboard)
+Producer ─▶ fetch_repos_<run>_repos ─┬─▶ Consumer worker-1 ─┐
+                                     ├─▶ Consumer worker-2 ─┼─▶ fetch_repos_<run>_results ─▶ Reporter
+                                     └─▶ Consumer worker-N ─┘
 ```
 
 ## Quick start
@@ -29,11 +28,15 @@ FRB_ORG=robocorp FRB_MAX_WORKERS=4 scripts/run_pipeline.sh
 # -> Dashboard: .fetch-repos/runs/<run>/dashboard.html
 ```
 
-The same thing step by step. Every process needs the same `FRB_RUN_ID`:
+For planning alone, `FRB_ORG=robocorp rcc run -t Producer` prints a new run ID.
+Producer uses queued inputs first. With a fresh queue it creates the inputs
+from `FRB_INPUT_FILE`, `FRB_ORG` or `ORG_NAME`, in that order. The optional
+`rcc run --dev -t Seed` helper can preload a named run for testing.
+
+To run each stage separately, share one `FRB_RUN_ID` across processes.
 
 ```bash
 export FRB_RUN_ID=demo-1 FRB_ORG=robocorp
-rcc run -t Seed --silent
 rcc run -t Producer --silent
 rcc run -t QueueStatus --silent                     # writes .fetch-repos/runs/demo-1/pending-repos.txt
 for i in 1 2 3; do FRB_WORKER_ID=worker-$i rcc run -t Consumer --silent & done; wait
@@ -60,13 +63,17 @@ If it doesn't open automatically, use the private file link printed in the termi
 Keep the terminal open and press Ctrl+C there to stop the runner. Closing the tab
 leaves the current job running.
 
-Use **Load folder** to read a robot folder or its immediate children. You can
-also set `ROBOT_FOLDER` when starting the runner. This checkout stays at the top.
-Check the path under the robot name when two checkouts have the same name.
+Under a directory named `robots`, Runner lists sibling robots by default.
+Elsewhere it starts in this checkout. Set `ROBOT_FOLDER` or use **Load folder**
+to select a directory. This checkout stays at the top.
 
-- **Full run** uses this checkout's Fetch Repos pipeline and shared queue. Choose
+- **Run pipeline** uses this checkout's Fetch Repos pipeline and shared queue. Choose
   a GitHub account and worker limit. For recovery and JATT options use `AssistantOrg`.
-- **Tasks** and **Developer** run a selected entry from `tasks` or `devTasks`
+- **Producer** uses the same account field to plan without cloning. QueueStatus,
+  Consumer, Reporter, Dashboard and InspectQueue use the latest run ID in this
+  Runner session. Set `FRB_RUN_ID` before starting Runner to target an existing
+  queue with Producer.
+- Task rows and **Developer** run a selected entry from `tasks` or `devTasks`
   once. Tests appear wherever the robot lists them. Supply required environment
   variables before launching the runner.
 
@@ -175,7 +182,7 @@ that disagrees with the ladder is an error, so roles cannot drift into
 `RecoverOrphanedItems` (or the Assistant's *Recover + resume*) returns
 reservations older than `FRB_ORPHAN_MINUTES` (default 30) to `PENDING` in **this
 run's** DB, then you resume by re-running the pipeline with the same
-`FRB_RUN_ID`. Seed and a *finished* Producer are idempotent, so only pending
+`FRB_RUN_ID`. A *finished* Producer skips input creation, so only pending
 work is consumed. An *interrupted* production is never resumed: some seeds may
 already be released with items published, so the Producer refuses, the run stays
 `incomplete`, and you start a new `FRB_RUN_ID`.
@@ -249,7 +256,7 @@ fast with an explanation until the pins line up.
 1. **Setup:** org field with Enter-to-start, a worker slider, options (fail on any
    failure, JATT capsule), preflight chips (RCC version, token, state dir) and
    recent runs with dashboard links.
-2. **Live run:** Seed → Plan → Clone → Reconcile stepper, a progress bar, queue
+2. **Live run:** Plan → Clone → Reconcile stepper, a progress bar, queue
    tiles, one card per worker showing what it is cloning right now, an activity
    feed, and a Cancel button that stops every process in the run.
 3. **Results:** a verdict hero, accounting tiles, a needs-attention list, archived

@@ -1,4 +1,4 @@
-"""Seed the run's producer queue (robot.yaml: Seed).
+"""Prepare Producer inputs, also available through the Seed developer task.
 
 Input, in priority order:
   FRB_INPUT_FILE   JSON: a payload object, a list of payloads, or Control Room
@@ -30,25 +30,37 @@ def _payloads() -> list[dict]:
     org = os.getenv("FRB_ORG") or os.getenv("ORG_NAME")
     if org:
         return [{"org": org}]
-    raise SystemExit("Set FRB_INPUT_FILE or FRB_ORG (or ORG_NAME).")
+    raise config.ConfigError("Set FRB_INPUT_FILE or FRB_ORG (or ORG_NAME), or supply queued inputs.")
+
+
+def prepare(cfg: config.RunConfig, *, force: bool = False):
+    """Resolve inputs before creating a manifest. Existing queues take precedence."""
+    from actions.work_items import create_adapter
+
+    adapter = create_adapter()
+    stats = adapter.get_queue_stats(cfg.seed_queue)
+    if stats["total"] and not force:
+        if stats["pending"] != stats["total"]:
+            raise config.ConfigError("Producer inputs were already claimed or processed. Use a new FRB_RUN_ID.")
+        return adapter, []
+    payloads = _payloads()
+    if not payloads:
+        raise config.ConfigError("FRB_INPUT_FILE must contain at least one input payload.")
+    return adapter, payloads
+
+
+def publish(cfg: config.RunConfig, adapter, payloads: list[dict]) -> None:
+    for payload in payloads:
+        if isinstance(payload, dict):
+            payload = {**payload, "run_id": cfg.run_id}
+        adapter.seed_input(payload=payload, queue_name=cfg.seed_queue)
 
 
 def main() -> int:
     cfg = config.apply_role_env("seed")
-    from actions.work_items import create_adapter
-
-    adapter = create_adapter()
-    existing = adapter.get_queue_stats(cfg.seed_queue).get("total", 0)
-    if existing and os.getenv("FRB_SEED_FORCE") != "1":
-        print(f"Seed queue {cfg.seed_queue} already has {existing} item(s); not reseeding.")
-        return 0
-    payloads = _payloads()
-    for payload in payloads:
-        if isinstance(payload, dict):
-            payload = {**payload, "run_id": cfg.run_id}
-        item_id = adapter.seed_input(payload=payload, queue_name=cfg.seed_queue)
-        print(f"seeded {item_id} -> {cfg.seed_queue}")
-    print(f"run={cfg.run_id} seeded={len(payloads)} db={os.environ.get('RC_WORKITEM_DB_PATH')}")
+    adapter, payloads = prepare(cfg, force=os.getenv("FRB_SEED_FORCE") == "1")
+    publish(cfg, adapter, payloads)
+    print(f"run={cfg.run_id} seeded={len(payloads)}")
     return 0
 
 

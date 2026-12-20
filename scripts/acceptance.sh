@@ -46,7 +46,7 @@ json.dump(src, open(f"{sys.argv[1]}/seed-six.json", "w"))
 PY
   export FRB_RUN_ID="acc-interrupted-$$" FRB_INPUT_FILE="$FIX/seed-six.json"
   mkdir -p "$(run_dir)/logs/console"
-  LOGNAME_=seed rcc_task -t Seed && LOGNAME_=producer rcc_task -t Producer || return 1
+  LOGNAME_=producer rcc_task -t Producer || return 1
   declare -A pid
   for w in worker-1 worker-2; do
     FRB_ALLOW_FAULT_INJECTION=1 FRB_FAULT_SLEEP_BEFORE_CLONE="repo-02=120" FRB_FAULT_CRASH_AFTER_RESULT="repo-04" \
@@ -86,7 +86,7 @@ json.dump(src, open(f"{sys.argv[1]}/seed-two.json", "w"))
 PY
   export FRB_INPUT_FILE="$FIX/seed-two.json"
   mkdir -p "$(run_dir)/logs/console"
-  LOGNAME_=seed rcc_task -t Seed && LOGNAME_=producer rcc_task -t Producer || return 1
+  LOGNAME_=seed rcc_task --dev -t Seed && LOGNAME_=producer rcc_task -t Producer || return 1
   FRB_ALLOW_FAULT_INJECTION=1 LOGNAME_=inject rcc_task --dev -t InjectMalformedItem || return 1
   FRB_WORKER_ID=worker-1 LOGNAME_=worker-1 rcc_task -t Consumer || true  # the bad item fails, loop continues
   LOGNAME_=reporter rcc_task -t Reporter && { echo "reporter should flag the unexpected item"; return 1; }

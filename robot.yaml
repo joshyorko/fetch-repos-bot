@@ -4,16 +4,13 @@
 # Shared-queue workers (one host / one CI job, one SQLite DB per run outside output/):
 #   FRB_ORG=<org> FRB_MAX_WORKERS=4 scripts/run_pipeline.sh
 # or step by step with the same FRB_RUN_ID in every process:
-#   rcc run -t Seed --silent        # FRB_ORG=<org> or FRB_INPUT_FILE=<payload.json>
-#   rcc run -t Producer --silent
+#   rcc run -t Producer --silent    # FRB_ORG=<org>, FRB_INPUT_FILE=<payload.json> or queued inputs
 #   rcc run -t QueueStatus --silent # writes <run>/pending-repos.txt
 #   FRB_WORKER_ID=worker-1 rcc run -t Consumer --silent &   # x min(max_workers, pending)
 #   wait
 #   rcc run -t Reporter --silent    # exits non-zero unless the run reconciles complete
 
 tasks:
-  Seed:
-    shell: python -m fetchbot.seed
   Producer:
     shell: python -m fetchbot.launch producer
   QueueStatus:
@@ -32,6 +29,8 @@ tasks:
     shell: python -m runner
 
 devTasks:
+  Seed:
+    shell: python -m fetchbot.seed
   InspectQueue:
     shell: python -m fetchbot.queues inspect
   RecoverOrphanedItems:

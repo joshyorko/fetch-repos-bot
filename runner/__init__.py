@@ -8,10 +8,14 @@ from pathlib import Path
 
 import yaml
 
-from fetchbot import control
+from fetchbot import config, control
 from runner.console import Console
 
 HOME = control.ROOT
+
+
+def default_folder():
+    return os.getenv("ROBOT_FOLDER") or (HOME.parent if HOME.parent.name == "robots" else HOME)
 
 
 def catalog(folder):
@@ -46,7 +50,7 @@ def catalog(folder):
     return dict(folder=str(root), robots=robots, skipped=skipped)
 
 
-def launch(robot, group, task):
+def launch(robot, group, task, *, org="", run_id=None):
     if group not in ("tasks", "devTasks") or task not in robot[group]:
         raise ValueError("Choose a listed task.")
     root = Path(robot["path"])
@@ -54,9 +58,15 @@ def launch(robot, group, task):
     if group == "devTasks":
         command.append("--dev")
     command.extend(["-t", task, "--silent"])
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    if run_id:
+        env["FRB_RUN_ID"] = run_id
+    if org:
+        env.pop("FRB_INPUT_FILE", None)
+        env["FRB_ORG"] = org
     return subprocess.Popen(command, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                            env=env)
 
 
 class Session:
@@ -68,6 +78,7 @@ class Session:
         self.title = ""
         self.stopped = False
         self.console = None
+        self.run_id = None
 
     def status(self):
         if self.pipeline:
@@ -90,12 +101,22 @@ class Session:
             if not robot["guided"] or not 1 <= workers <= 16:
                 raise ValueError("Choose Fetch Repos and between 1 and 16 workers.")
             pipeline = control.Controller()
-            pipeline.start(org, workers)
+            self.run_id = pipeline.start(org, workers).run_id
             self.pipeline, self.process = pipeline, None
             self.title = f"Archive · {org}"
             console.follow(console.pipeline, pipeline.run)
         else:
-            self.process = launch(robot, group, task)
+            run_id = None
+            producer = robot["guided"] and group == "tasks" and task == "Producer"
+            if producer:
+                if org and not control.ORG_RE.fullmatch(org):
+                    raise ValueError("Enter a GitHub user or organization.")
+                run_id = os.getenv("FRB_RUN_ID") or config.new_run_id()
+            elif robot["guided"] and task in {"QueueStatus", "Consumer", "Reporter", "Dashboard", "InspectQueue"}:
+                run_id = self.run_id
+            self.process = launch(robot, group, task, org=org if producer else "", run_id=run_id)
+            if producer:
+                self.run_id = run_id
             self.pipeline, self.stopped = None, False
             self.title = f"{robot['name']} · {task}"
             console.follow(console.pipe, self.process.stdout)

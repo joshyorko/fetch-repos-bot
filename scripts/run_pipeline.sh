@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one Fetch Repos Bot pass on this host: seed -> producer -> N shared-queue
+# Run one Fetch Repos Bot pass on this host: producer -> N shared-queue
 # consumers -> reporter. All RCC processes share one run-scoped SQLite DB and
 # run dir under $FRB_STATE_DIR (outside output/).
 #
@@ -46,11 +46,6 @@ if ! [[ "$MAX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
   echo "FRB_MAX_WORKERS must be a positive integer" >&2; exit 2
 fi
 
-stage "seed"
-if ! rcc_task Seed seed; then
-  stage "failed seed"; cat "$RUN_DIR/logs/console/seed.log" >&2; exit 3
-fi
-
 stage "producer"
 producer_rc=0
 rcc_task Producer producer || producer_rc=$?
@@ -82,8 +77,10 @@ fi
 stage "reporter"
 reporter_rc=0
 rcc_task Reporter reporter || reporter_rc=$?
-grep -a '^{"verdict"' "$RUN_DIR/logs/console/reporter.log" | tail -n 1 || true
 stage "done rc=$reporter_rc"
-echo "Report:    $RUN_DIR/final/report.json"
-echo "Dashboard: $RUN_DIR/dashboard.html"
+if [[ "${FRB_LIVE_CONSOLE:-0}" != 1 ]]; then
+  grep -a '^{"verdict"' "$RUN_DIR/logs/console/reporter.log" | tail -n 1 || true
+  echo "Report:    $RUN_DIR/final/report.json"
+  echo "Dashboard: $RUN_DIR/dashboard.html"
+fi
 exit "$reporter_rc"

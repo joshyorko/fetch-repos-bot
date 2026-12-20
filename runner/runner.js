@@ -74,7 +74,10 @@ function library(data) {
         const row = element('div', task, 'task');
         const button = element('button', 'Run', 'run');
         button.setAttribute('aria-label', 'Run ' + task + ' in ' + item.name);
-        button.onclick = () => start(item, group, task);
+        button.onclick = () => {
+          const org = item.guided && task === 'Producer' ? card.querySelector('[name=org]').value.trim() : '';
+          start(item, group, task, org);
+        };
         row.append(button);
         card.querySelector('.' + group).append(row);
       }
@@ -215,7 +218,8 @@ async function watch() {
 
 async function start(item, group, task, org = '', workers = 4) {
   if (active) return;
-  const title = group === 'pipeline' ? 'Archive ' + org + ' with up to ' + workers + ' workers' : item.name + ' · ' + task;
+  const title = group === 'pipeline' ? 'Archive ' + org + ' with up to ' + workers + ' workers' :
+    item.name + ' · ' + task + (org ? ' · ' + org : '');
   if (!confirm(title + '\n' + item.path + '\n\nRun this trusted local task with your current environment?')) return;
   $('error').textContent = '';
   setBusy(true);

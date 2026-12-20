@@ -25,7 +25,7 @@ from fetchbot import config
 ROOT = config.ROBOT_ROOT
 PIPELINE = ROOT / "scripts" / "run_pipeline.sh"
 ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-STAGES = ("seed", "producer", "consumers", "reporter")
+STAGES = ("producer", "consumers", "reporter")
 
 
 def _ts(value: str | None) -> float | None:

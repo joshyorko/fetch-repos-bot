@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from runner import HOME, Session, catalog
+from runner import HOME, Session, catalog, default_folder
 from runner.__main__ import create_app
 from runner.console import Console, LIMIT, MAX_LINE
 
@@ -47,6 +47,37 @@ class RunnerTests(unittest.TestCase):
         other = catalog(self.root)["robots"][1]
         with self.assertRaises(ValueError):
             Session().start(other, "pipeline", org="fixture")
+
+    def test_sibling_discovery_only_in_robots_folder(self):
+        with patch.dict("os.environ", {"ROBOT_FOLDER": ""}):
+            with patch("runner.HOME", self.robot):
+                self.assertEqual(default_folder(), self.robot)
+            with patch("runner.HOME", self.root / "robots" / "fetch-repos-bot"):
+                self.assertEqual(default_folder(), self.root / "robots")
+                with patch.dict("os.environ", {"ROBOT_FOLDER": str(self.robot)}):
+                    self.assertEqual(default_folder(), str(self.robot))
+
+    def test_producer_and_follow_up_share_run_without_leaking_to_other_robots(self):
+        session = Session()
+        home = catalog(HOME)["robots"][0]
+        self.assertIn("Seed", home["devTasks"])
+        self.assertNotIn("Seed", home["tasks"])
+        with patch.dict("os.environ", {"FRB_INPUT_FILE": "old.json", "FRB_RUN_ID": ""}), \
+                patch("runner.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.stdout = io.BytesIO()
+            session.start(home, "tasks", "Producer", org="fixture")
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["FRB_ORG"], "fixture")
+            self.assertNotIn("FRB_INPUT_FILE", env)
+            self.assertTrue(env["FRB_RUN_ID"])
+            for task in ("QueueStatus", "Consumer", "Reporter"):
+                popen.return_value.stdout = io.BytesIO()
+                session.start(home, "tasks", task)
+                self.assertEqual(popen.call_args.kwargs["env"]["FRB_RUN_ID"], env["FRB_RUN_ID"])
+            popen.return_value.stdout = io.BytesIO()
+            session.start(self.item, "tasks", "Run Task")
+            self.assertEqual(popen.call_args.kwargs["env"]["FRB_RUN_ID"], "")
 
     def test_run_in_target_directory_and_report_failure(self):
         session = Session()

@@ -2,7 +2,7 @@
 
 Ladder (see fetchbot/config.py):
 
-    Seed -> fetch_repos_<run> -> Producer -> fetch_repos_<run>_repos
+    Producer (initialize or use fetch_repos_<run>) -> fetch_repos_<run>_repos
          -> N concurrent Consumers (atomic reservation from the one shared queue)
          -> fetch_repos_<run>_results -> Reporter (reconcile, archive, dashboard)
 
@@ -42,7 +42,7 @@ from actions.work_items import (
 from robocorp import log
 from robocorp.tasks import setup, task
 
-from fetchbot import artifacts, config, faults, github, secrets
+from fetchbot import artifacts, config, faults, github, secrets, seed
 from fetchbot.reconcile import reconcile
 
 NETWORK_ERROR_MARKERS = (
@@ -202,9 +202,13 @@ def producer():
         # manifest stays incomplete and the run reconciles as INCOMPLETE. Start a new run.
         raise RuntimeError(f"Production of {cfg.run_id} was interrupted earlier; "
                            "it cannot be resumed safely. Start a new FRB_RUN_ID.")
+    adapter, payloads = seed.prepare(cfg)
     manifest = {"run_id": cfg.run_id, "complete": False, "entries": [], "seed_failures": [],
                 "seeds": 0, "enqueued": 0, "started_at": _now()}
-    _write_json(cfg.manifest_path, manifest)  # visible as incomplete until production ends
+    # Claim the run before publishing even the first input of a multi-payload file.
+    with cfg.manifest_path.open("x") as out:
+        json.dump(manifest, out)
+    seed.publish(cfg, adapter, payloads)
     seen: set[str] = set()
 
     for item in _inputs(logger):

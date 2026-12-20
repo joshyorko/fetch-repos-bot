@@ -38,7 +38,7 @@ VERDICT = {
     "incomplete": ("REPORT_PROBLEM", RED, "Run incomplete",
                    "Some work is unaccounted for. Recover and resume before relying on this run."),
 }
-STEPS = [("seed", "Seed"), ("producer", "Plan"), ("consumers", "Clone"), ("reporter", "Reconcile")]
+STEPS = [("producer", "Plan"), ("consumers", "Clone"), ("reporter", "Reconcile")]
 
 
 # --------------------------------------------------------------------------- window choice

@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from runner import HOME, Session, catalog
+from runner import Session, catalog, default_folder
 
 
 class Selection(BaseModel):
@@ -129,7 +129,7 @@ def main():
     with socket.socket() as sock, tempfile.TemporaryDirectory(prefix="robot-runner-") as tmp:
         sock.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        app = create_app(origin, key, os.getenv("ROBOT_FOLDER") or HOME)
+        app = create_app(origin, key, default_folder())
         # Keep the session key out of RCC's captured console and HTTP access logs.
         shortcut = Path(tmp) / "open.html"
         shortcut.write_text(f'<meta http-equiv="refresh" content="0;url={origin}/#{key}">')

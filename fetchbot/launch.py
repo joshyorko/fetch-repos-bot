@@ -27,6 +27,8 @@ def main(argv: list[str]) -> int:
         print(f"usage: python -m fetchbot.launch {{{','.join(TASKS)}}}", file=sys.stderr)
         return 2
     role = argv[0]
+    if role == "producer" and not os.getenv("FRB_RUN_ID", "").strip():
+        os.environ["FRB_RUN_ID"] = config.new_run_id()
     cfg = config.apply_role_env(role)
     label = role
     if role == "consumer":
