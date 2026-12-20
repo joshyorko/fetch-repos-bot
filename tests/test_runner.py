@@ -126,6 +126,20 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Session().start(home, "pipeline", org="fixture", workers=count)
 
+    def test_pipeline_status_keeps_verification_separate_from_zip_creation(self):
+        session = Session()
+        counts = {"expected": 4, "succeeded": 4}
+        report = {"verdict": "success", "counts": counts, "final_archive": {"error": "write failed"}}
+        session.pipeline = SimpleNamespace(snapshot=lambda: {
+            "report": report, "finished": True, "stage": "done", "total": 4, "finished_items": 4,
+            "workers": [], "error": None, "cancelled": False, "run_dir": str(self.root),
+        })
+        status = session.status()
+        self.assertEqual(status["counts"], counts)
+        self.assertTrue(status["archive_error"])
+        report["final_archive"] = {"repositories": 4}
+        self.assertFalse(session.status()["archive_error"])
+
     def test_console_limits_and_filters_before_retaining(self):
         with patch.dict("os.environ", {"GITHUB_TOKEN": "synthetic-value"}):
             console = Console()

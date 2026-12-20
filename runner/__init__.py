@@ -86,7 +86,9 @@ class Session:
             report = snap["report"] or {}
             return dict(title=self.title, active=not snap["finished"], stage=snap["stage"],
                         total=snap["total"], done=snap["finished_items"], workers=snap["workers"],
-                        verdict=report.get("verdict"), failed=bool(snap["error"]),
+                        verdict=report.get("verdict"), counts=report.get("counts"),
+                        archive_error=bool(report.get("final_archive", {}).get("error")),
+                        failed=bool(snap["error"]),
                         stopped=snap["cancelled"], path=snap["run_dir"])
         if self.process:
             code = self.process.poll()

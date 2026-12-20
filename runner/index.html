@@ -25,6 +25,10 @@
     <div id="terminal">
       <div class="tools">
         <b>Console</b>
+        <select id="view" aria-label="Output detail" hidden>
+          <option value="activity">Activity</option>
+          <option value="full">Full log</option>
+        </select>
         <select id="source" aria-label="Log source"><option value="">All sources</option></select>
         <input type="search" id="find" placeholder="Filter output" aria-label="Filter output">
         <button id="follow" aria-pressed="true">Pause</button>
@@ -35,7 +39,7 @@
       <div class="foot"><span id="connection"></span><span id="counter"></span></div>
     </div>
   </div>
-  <div id="path"></div>
+  <details id="location" hidden><summary>Run folder</summary><div id="path"></div></details>
 </section>
 <div class="bar library">
   <h1>Robots</h1><span id="total"></span>

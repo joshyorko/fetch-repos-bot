@@ -78,6 +78,8 @@ to select a directory. This checkout stays at the top.
   variables before launching the runner.
 
 The read-only console follows stdout and stderr as complete lines arrive.
+Fetch Repos pipelines open in **Activity**. Choose **Full log** for RCC
+startup details, queue JSON and file paths. Ordinary tasks show full output.
 Select a worker or source, filter text, pause scrolling, expand the console,
 or save the visible lines. Pause leaves the job running. Refreshing the page
 replays up to 512 lines from the latest run while the runner is open. Longer

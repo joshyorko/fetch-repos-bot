@@ -99,20 +99,28 @@ function status(s) {
   $('monitor').hidden = false;
   $('stop').hidden = !active;
   $('job').textContent = s.title;
-  const failed = s.failed || (s.code != null && s.code !== 0) || (s.verdict && s.verdict !== 'success');
+  const failed = s.failed || s.archive_error || (s.code != null && s.code !== 0) || (s.verdict && s.verdict !== 'success');
   $('state').className = active ? '' : s.stopped || failed ? 'bad' : 'good';
   $('state').textContent = active ? (s.stopped ? 'Stopping…' : 'Running') :
     s.stopped ? (s.verdict === 'incomplete' ? 'Stopped · incomplete' : 'Stopped') :
-    s.failed ? 'Run failed' : s.verdict?.replaceAll('_', ' ') || (failed ? 'Task failed' : 'Completed');
-  $('progress').textContent = s.stage || (s.code == null ? '' : 'RCC exit ' + s.code);
+    s.archive_error ? 'ZIP creation failed' : s.failed ? 'Run failed' :
+    s.verdict === 'success' ? 'Verified' : s.verdict?.replaceAll('_', ' ') || (failed ? 'Task failed' : 'Completed');
+  const counts = s.counts;
+  $('progress').textContent = counts ? [
+    counts.succeeded + ' of ' + counts.expected + ' archived',
+    ...['failed', 'rejected', 'unfinished', 'missing', 'unexpected', 'duplicates']
+      .filter(k => counts[k]).map(k => counts[k] + ' ' + k)
+  ].join(' · ') : s.stage || (s.code == null ? '' : 'RCC exit ' + s.code);
   $('pool').hidden = !s.stage;
+  $('view').hidden = !s.stage;
+  $('location').hidden = !s.path;
   $('path').textContent = s.path || '';
   if (!s.stage) return;
   $('processed').textContent = s.done + ' / ' + s.total;
   $('bar').max = s.total || 1;
   $('bar').value = s.done;
   $('workers').replaceChildren(...s.workers.map(w => {
-    const activity = s.stopped && !active ? 'Stopped' : w.repo || (w.starting ? 'Starting…' : 'Idle');
+    const activity = !active ? (s.stopped ? 'Stopped' : 'Finished') : w.repo || (w.starting ? 'Starting…' : 'Idle');
     const b = element('button', w.worker);
     b.append(element('small', activity), element('small', w.done + ' done · ' + w.failed + ' failed'));
     b.value = w.worker;
@@ -125,17 +133,32 @@ function status(s) {
   }));
 }
 
-function matches(line) {
-  return (!$('source').value || line[2] === $('source').value) &&
-    line[3].toLowerCase().includes($('find').value.toLowerCase());
+// Only condense known Fetch Repos chatter. Unknown lines and failures stay visible.
+function activity(source, message) {
+  if (/^(?:\[fetchbot\] run=|Collecting task |={4,}(?: Running: \w+ =+)?$|Log \(html\): |\w+ status: PASS$)/.test(message)) return '';
+  if (source === 'pipeline') {
+    const stage = message.replace(/^==> \[[^\]]+\] /, '');
+    if (stage === 'producer') return 'Planning repositories';
+    if (stage === 'reporter') return 'Verifying archives';
+    if (stage === 'done rc=0' || stage === 'consumers joined failed_workers=0') return '';
+    return stage.replace(/^consumers (\d+) pending=(\d+)$/, 'Starting $1 workers for $2 repositories');
+  }
+  if (source === 'producer' && /^Producer \S+ \[[#-]+\]/.test(message)) return '';
+  if (source === 'queue-status' && message.startsWith('{"fetch_repos_')) return '';
+  if (source === 'reporter' && /^(?:Report: |Dashboard: |\{"verdict":)/.test(message)) return '';
+  if (source === 'reporter' && /^complete=True success=True /.test(message)) return 'Verification passed';
+  if (/^worker-\d+$/.test(source) && /^queue drained after /.test(message)) return '';
+  return message;
 }
 
 function display(batch) {
   const fragment = document.createDocumentFragment();
   for (const line of batch) {
-    if (!matches(line)) continue;
-    const [seq, time, source, message] = line;
-    const style = /\b(error|failed|exception|traceback)\b/i.test(message) ? 'fail' :
+    const [seq, time, source, raw] = line;
+    if ($('source').value && source !== $('source').value) continue;
+    const message = $('view').value === 'activity' ? activity(source, raw) : raw;
+    if (!message || !message.toLowerCase().includes($('find').value.toLowerCase())) continue;
+    const style = /\b(error|failed|exception|traceback)\b(?!["']?\s*[:=]\s*0\b)/i.test(message) ? 'fail' :
       /\bwarn(ing)?\b/i.test(message) ? 'warn' : /\b(ok|success|passed|archived)\b/i.test(message) ? 'pass' : '';
     const row = element('div', '', 'line ' + style);
     row.dataset.seq = seq;
@@ -170,6 +193,8 @@ function update(packet) {
     run = packet.run;
     rows = [];
     cursor = 0;
+    $('view').value = packet.state.stage ? 'activity' : 'full';
+    $('location').open = false;
     $('source').replaceChildren(new Option('All sources', ''));
     $('find').value = '';
     follow(true);
@@ -256,7 +281,7 @@ $('fold').onclick = () => fold(!$('details').hidden);
 $('expand').onclick = () => expand(!$('monitor').classList.contains('expanded'));
 document.onkeydown = e => { if (e.key === 'Escape') expand(false); };
 $('follow').onclick = () => follow(!following);
-$('source').onchange = $('find').oninput = filterLogs;
+$('view').onchange = $('source').onchange = $('find').oninput = filterLogs;
 $('save').onclick = () => {
   const text = [...$('lines').children].map(row => [...row.children].map(c => c.textContent).join(' ')).join('\n');
   const a = document.createElement('a');
